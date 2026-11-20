@@ -8,6 +8,7 @@ mod chatgpt_response_json;
 pub mod cli;
 pub mod codex_app_server_process;
 pub mod codex_app_server_stdio;
+mod codex_app_server_websocket;
 mod codex_state;
 pub mod elapsed_duration;
 mod inventory;

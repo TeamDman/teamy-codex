@@ -32,7 +32,8 @@ teamy-codex --output-format json thread list --observe --isolated --limit 20
 ## Sources and limits
 
 The default connection launches `codex app-server proxy`, which attaches through
-the supported shared app-server control socket. `--socket PATH` explicitly
+the supported shared app-server control socket. The proxy relays raw bytes;
+the observer performs a WebSocket upgrade and exchanges bounded text frames. `--socket PATH` explicitly
 selects a socket using the proxy's `--sock` option. `--codex-bin PATH` selects
 the executable. It never starts/restarts a shared daemon or resumes a thread.
 All documented source kinds, including exec, appServer, subagents, and unknown,

@@ -3,15 +3,16 @@ use crate::cli::output::CliOutput;
 use crate::codex_app_server_process::{ThreadTarget, run_turn_owned};
 use crate::codex_app_server_stdio::TurnOutcome;
 use arbitrary::Arbitrary;
-use eyre::Context;
+use eyre::{Context, ContextCompat, ensure};
 use facet::Facet;
 use figue as args;
+use std::path::Path;
 use std::process::Command;
 use teamy_cancellation::CancellationToken;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct AppServerThreadStartArgs {
-    /// Absolute working directory for the new persisted thread.
+    /// Existing working directory for the new persisted thread. Relative paths are resolved locally.
     #[facet(args::named)]
     pub cwd: String,
 
@@ -28,7 +29,7 @@ pub struct AppServerThreadStartArgs {
 impl AppServerThreadStartArgs {
     /// # Errors
     ///
-    /// Returns an error if the owned child, protocol, or cancellation fails.
+    /// Returns an error if the directory, owned child, protocol, or cancellation fails.
     pub async fn invoke(
         self,
         global_args: &GlobalArgs,
@@ -52,11 +53,12 @@ impl AppServerThreadStartArgs {
         cancellation_token: CancellationToken,
     ) -> eyre::Result<TurnOutcome> {
         cancellation_token.bail_if_cancelled()?;
+        let cwd = canonicalize_cwd(&self.cwd)?;
         let worker_token = cancellation_token.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             run_turn_owned(
                 &mut command,
-                ThreadTarget::Start { cwd: self.cwd },
+                ThreadTarget::Start { cwd },
                 self.prompt,
                 &worker_token,
             )
@@ -64,6 +66,32 @@ impl AppServerThreadStartArgs {
         .await
         .wrap_err("app-server process owner panicked")??;
         Ok(outcome)
+    }
+}
+
+fn canonicalize_cwd(input: &str) -> eyre::Result<String> {
+    let directory = Path::new(input)
+        .canonicalize()
+        .wrap_err_with(|| format!("could not resolve working directory {input:?}"))?;
+    ensure!(
+        directory.is_dir(),
+        "working directory {input:?} is not a directory"
+    );
+    Ok(directory
+        .to_str()
+        .wrap_err("canonical working directory is not valid UTF-8")?
+        .to_owned())
+}
+
+#[cfg(test)]
+mod cwd_tests {
+    use super::canonicalize_cwd;
+
+    #[test]
+    fn rejects_a_file_as_working_directory() {
+        let file = std::env::current_exe().unwrap();
+        let error = canonicalize_cwd(file.to_str().unwrap()).unwrap_err();
+        assert!(error.to_string().contains("is not a directory"));
     }
 }
 
@@ -75,14 +103,15 @@ mod tests {
     use teamy_cancellation::CancellationToken;
 
     #[tokio::test]
-    async fn start_command_returns_typed_fake_server_outcome() {
-        let cwd = std::env::current_dir().unwrap();
+    async fn start_command_sends_canonical_cwd_for_dot() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
         let args = AppServerThreadStartArgs {
-            cwd: cwd.to_str().unwrap().to_owned(),
+            cwd: ".".to_owned(),
             prompt: "Describe this fixture".to_owned(),
             codex_bin: None,
         };
         let mut command = Command::new("powershell");
+        command.env("EXPECTED_TEST_CWD", cwd);
         command.args([
             "-NoProfile",
             "-NonInteractive",
@@ -90,7 +119,7 @@ mod tests {
             "$null = [Console]::In.ReadLine(); [Console]::Out.WriteLine('{\"id\":1,\"result\":{}}'); \
              $null = [Console]::In.ReadLine(); \
              $start = [Console]::In.ReadLine() | ConvertFrom-Json; \
-             if ($start.method -ne 'thread/start' -or $start.params.ephemeral -ne $false -or $start.params.sandbox -ne 'read-only') { exit 11 }; \
+             if ($start.method -ne 'thread/start' -or $start.params.ephemeral -ne $false -or $start.params.sandbox -ne 'read-only' -or $start.params.cwd -cne $env:EXPECTED_TEST_CWD) { exit 11 }; \
              [Console]::Out.WriteLine('{\"id\":2,\"result\":{\"thread\":{\"id\":\"thr_cli\",\"ephemeral\":false}}}'); \
              $turn = [Console]::In.ReadLine() | ConvertFrom-Json; \
              if ($turn.method -ne 'turn/start' -or $turn.params.approvalPolicy -ne 'on-request' -or $turn.params.sandboxPolicy.type -ne 'readOnly' -or $turn.params.sandboxPolicy.networkAccess -ne $false) { exit 12 }; \

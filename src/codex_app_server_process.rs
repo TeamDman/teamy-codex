@@ -7,7 +7,7 @@ use crate::codex_app_server_stdio::{
 use eyre::{Context, ContextCompat, bail, eyre};
 use std::io::{self, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -109,6 +109,7 @@ pub fn list_threads_owned(
         move |client, _, _| client.list_threads(limit, cursor.as_deref()),
         Some(Duration::from_secs(15)),
         false,
+        false,
     )
 }
 
@@ -162,6 +163,7 @@ pub fn run_turn_owned(
         },
         None,
         false,
+        false,
     )
 }
 
@@ -203,6 +205,7 @@ pub fn observe_threads(
         move |client, _, _| crate::active_threads::inspect(client, &request),
         Some(Duration::from_secs(15)),
         true,
+        !isolated,
     ) {
         Ok(report) => Ok(report),
         Err(error) => {
@@ -245,11 +248,12 @@ fn run_owned<T, F>(
     operation: F,
     timeout: Option<Duration>,
     observer: bool,
+    websocket: bool,
 ) -> eyre::Result<T>
 where
     T: Send + 'static,
     F: FnOnce(
-            &mut AppServerStdio<BufReader<ChildStdout>, SharedChildStdin>,
+            &mut AppServerStdio<Box<dyn io::BufRead + Send>, Box<dyn Write + Send>>,
             &AtomicBool,
             &mpsc::SyncSender<ActiveTurn>,
         ) -> eyre::Result<T>
@@ -294,14 +298,21 @@ where
     let protocol_worker = std::thread::Builder::new()
         .name("codex-app-server-stdio".to_owned())
         .spawn(move || {
-            let mut client = AppServerStdio::new(BufReader::new(stdout), protocol_stdin);
-            let initialized = if observer {
-                client.initialize_observer()
-            } else {
-                client.initialize()
-            };
-            let result = initialized
-                .and_then(|()| operation(&mut client, &protocol_interrupt, &started_sender));
+            let result = (|| {
+                let (reader, writer): crate::codex_app_server_websocket::ProtocolIo = if websocket {
+                    crate::codex_app_server_websocket::connect(stdout, protocol_stdin)?
+                } else {
+                    (Box::new(BufReader::new(stdout)), Box::new(protocol_stdin))
+                };
+                let mut client = AppServerStdio::new(reader, writer);
+                let initialized = if observer {
+                    client.initialize_observer()
+                } else {
+                    client.initialize()
+                };
+                initialized
+                    .and_then(|()| operation(&mut client, &protocol_interrupt, &started_sender))
+            })();
             let _ = sender.send(result);
         })
         .wrap_err("could not start app-server protocol reader")?;
