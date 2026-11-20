@@ -10,6 +10,8 @@ pub mod codex_app_server_process;
 pub mod codex_app_server_stdio;
 mod codex_app_server_websocket;
 mod codex_state;
+#[cfg(feature = "dot-jobs")]
+pub mod dot_jobs;
 pub mod elapsed_duration;
 mod inventory;
 pub mod logging_init;
@@ -109,6 +111,8 @@ pub fn main() -> eyre::Result<()> {
         #[cfg(feature = "telemetry")]
         cli::Command::Telemetry(_) => "telemetry",
         cli::Command::Dashboard(_) => "dashboard",
+        #[cfg(feature = "dot-jobs")]
+        cli::Command::DotJobs(_) => "dot-jobs",
     };
     let _command_span = tracing::info_span!("command", command = command_name).entered();
     tracing::debug!(command = command_name, "Dispatching command");

@@ -2,6 +2,8 @@ pub mod app_server;
 pub mod backup;
 pub mod chatgpt;
 pub mod dashboard;
+#[cfg(feature = "dot-jobs")]
+pub mod dot_jobs;
 pub mod global_args;
 pub mod output;
 #[cfg(feature = "telemetry")]
@@ -62,6 +64,8 @@ pub enum Command {
     #[cfg(feature = "telemetry")]
     Telemetry(telemetry::TelemetryArgs),
     Dashboard(dashboard::DashboardArgs),
+    #[cfg(feature = "dot-jobs")]
+    DotJobs(dot_jobs::DotJobsArgs),
 }
 
 impl Command {
@@ -83,6 +87,8 @@ impl Command {
             #[cfg(feature = "telemetry")]
             Self::Telemetry(args) => args.invoke(cancellation_token).await,
             Self::Dashboard(args) => args.invoke(global_args, cancellation_token).await,
+            #[cfg(feature = "dot-jobs")]
+            Self::DotJobs(args) => args.invoke(cancellation_token).await,
         }
     }
 }
