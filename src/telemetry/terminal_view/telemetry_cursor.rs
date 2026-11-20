@@ -1,4 +1,4 @@
-use super::event_name;
+use super::terminal_render::event_name;
 use teamy_tracing::telemetry::RecordStore;
 use teamy_tracing::telemetry::TelemetryRecord;
 

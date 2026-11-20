@@ -1,4 +1,5 @@
-use crate::backup::configured_backup_directory;
+use crate::backup::BackupConfig;
+use crate::backup::BackupDirectoryPath;
 use crate::backup::default_backup_jobs;
 use crate::backup::run_backup;
 use crate::cli::global_args::GlobalArgs;
@@ -28,7 +29,8 @@ impl BackupNowArgs {
         cancellation: &CancellationScope,
     ) -> eyre::Result<CliOutput> {
         let source = resolve_codex_home(global_args.codex_home.as_deref())?;
-        let destination = configured_backup_directory()?;
+        let config_path = BackupConfig::locate()?;
+        let (destination, _) = BackupDirectoryPath::load(&config_path)?;
         let report = run_backup(
             &source,
             &destination,

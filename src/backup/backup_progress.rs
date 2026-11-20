@@ -1,14 +1,10 @@
 use super::BackupProgressEstimates;
 use super::BackupProgressState;
 use super::BackupWorkTotals;
-use super::backup_operations::format_bytes;
-use super::backup_operations::format_duration;
-use super::backup_operations::format_optional_duration;
-use super::backup_operations::format_optional_rate;
-use super::backup_operations::progress_estimates;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::time::Duration;
 use std::time::Instant;
 use tracing::info;
 
@@ -38,7 +34,7 @@ impl BackupProgress {
     }
 
     fn estimates(&self, state: &BackupProgressState) -> BackupProgressEstimates {
-        progress_estimates(
+        BackupProgressEstimates::calculate(
             self.started_at.elapsed(),
             state.completed_items,
             self.totals.items,
@@ -126,6 +122,52 @@ impl BackupProgress {
             "Backup progress"
         );
     }
+}
+
+pub(super) fn format_bytes(bytes: u64) -> String {
+    const KIBIBYTE: u64 = 1024;
+    const MEBIBYTE: u64 = 1024 * KIBIBYTE;
+    const GIBIBYTE: u64 = 1024 * MEBIBYTE;
+
+    let (unit_bytes, unit) = if bytes >= GIBIBYTE {
+        (GIBIBYTE, "GiB")
+    } else if bytes >= MEBIBYTE {
+        (MEBIBYTE, "MiB")
+    } else if bytes >= KIBIBYTE {
+        (KIBIBYTE, "KiB")
+    } else {
+        return format!("{bytes} B");
+    };
+    let whole = bytes / unit_bytes;
+    let hundredths = (bytes % unit_bytes) * 100 / unit_bytes;
+    format!("{whole}.{hundredths:02} {unit}")
+}
+
+pub(super) fn format_duration(duration: Duration) -> String {
+    if duration.as_secs() == 0 {
+        return format!("{}ms", duration.as_millis());
+    }
+    let seconds = duration.as_secs();
+    let hours = seconds / 3600;
+    let minutes = seconds % 3600 / 60;
+    let seconds = seconds % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m {seconds:02}s")
+    } else {
+        format!("{minutes}m {seconds:02}s")
+    }
+}
+
+fn format_optional_duration(duration: Option<Duration>) -> String {
+    duration.map_or_else(|| "calculating".to_owned(), format_duration)
+}
+
+fn format_rate(bytes_per_second: u64) -> String {
+    format!("{}/s", format_bytes(bytes_per_second))
+}
+
+fn format_optional_rate(bytes_per_second: Option<u64>) -> String {
+    bytes_per_second.map_or_else(|| "calculating".to_owned(), format_rate)
 }
 
 #[cfg(test)]

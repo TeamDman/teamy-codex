@@ -6,7 +6,7 @@ send or archive anything, or run as a daemon.
 
 ## Automated fixtures
 
-`src/inventory.rs` uses in-memory SQLite fixtures to verify:
+`src/inventory/inventory_tests.rs` uses in-memory SQLite fixtures to verify:
 
 - an inclusive activity cutoff and exclusion at one millisecond before it;
 - normalization of legacy Unix-second timestamps to milliseconds;

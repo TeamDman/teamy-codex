@@ -1,48 +1,25 @@
 #![cfg(feature = "telemetry")]
 
+#[path = "support/terminal_telemetry/process_log_delivery.rs"]
+mod process_log_delivery;
+#[path = "support/terminal_telemetry/receiver_lifecycle.rs"]
+mod receiver_lifecycle;
+#[path = "support/terminal_telemetry/terminal_output.rs"]
+mod terminal_output;
+
 #[path = "../examples/send_synthetic_otel.rs"]
 mod synthetic_sender;
 
-use std::io::Write;
-use std::io::{self};
-use std::str;
-use teamy_codex::telemetry::terminal_capture::TerminalCapture;
 use teamy_codex::telemetry::terminal_view::TelemetryCursor;
 use teamy_codex::telemetry::terminal_view::detail_rows;
 use teamy_codex::telemetry::terminal_view::detail_text;
 use teamy_codex::telemetry::terminal_view::detail_update;
 use teamy_codex::telemetry::terminal_view::event_summary;
-use teamy_codex::telemetry::terminal_view::print_above;
-use teamy_codex::telemetry::terminal_view::write_event;
 use teamy_tracing::telemetry::Attribute;
 use teamy_tracing::telemetry::RecordStore;
 use teamy_tracing::telemetry::StoreLimits;
 use teamy_tracing::telemetry::TelemetryRecord;
 use teamy_tracing::telemetry::TelemetryValue;
-use tokio::net::TcpListener;
-use tokio::runtime::Builder;
-use tokio::task::spawn_blocking;
-use tracing_subscriber::fmt::MakeWriter;
-
-struct Broken;
-impl Write for Broken {
-    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-        Err(io::Error::other("synthetic sink failure"))
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-struct FlushBroken;
-impl Write for FlushBroken {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Err(io::Error::other("synthetic flush failure"))
-    }
-}
 
 fn result_record() -> TelemetryRecord {
     TelemetryRecord {
@@ -475,164 +452,4 @@ fn release_shaped_event_name_attribute_and_string_fields_render() {
     assert!(detail.contains("Command:\nWrite-Output 'synthetic'"));
     assert!(detail.contains("Shell: PowerShell (powershell)"));
     assert!(detail.contains("Output preview:\nsynthetic"));
-}
-
-#[test]
-fn process_logs_are_acknowledged_only_after_delivery() {
-    let capture = TerminalCapture::default();
-    let mut writer = capture.make_writer();
-    write!(writer, "first").unwrap();
-    drop(writer);
-    let mut writer = capture.make_writer();
-    write!(writer, "second").unwrap();
-    drop(writer);
-    let (records, _) = capture.snapshot().unwrap();
-    assert_eq!(records.len(), 2);
-    capture.acknowledge(records[0].0).unwrap();
-    let mut tail = Vec::new();
-    capture.finish(&mut tail).unwrap();
-    assert_eq!(tail, b"second");
-}
-
-#[test]
-fn replay_retains_record_if_flush_fails() {
-    let capture = TerminalCapture::default();
-    write!(capture.make_writer(), "pending").unwrap();
-    capture.finish(FlushBroken).unwrap_err();
-    assert_eq!(capture.snapshot().unwrap().0.len(), 1);
-    let mut output = Vec::new();
-    capture.finish(&mut output).unwrap();
-    assert_eq!(output, b"pending");
-}
-
-#[test]
-fn hidden_console_retains_logs_until_visible() {
-    use teamy_codex::telemetry::terminal_view::TerminalState;
-    use teamy_codex::telemetry::terminal_view::process_log_batch_limit;
-    let capture = TerminalCapture::default();
-    write!(capture.make_writer(), "while hidden").unwrap();
-    assert_eq!(
-        capture
-            .snapshot_limit(process_log_batch_limit(TerminalState::Hidden))
-            .unwrap()
-            .0
-            .len(),
-        0
-    );
-    let (pending, _) = capture
-        .snapshot_limit(process_log_batch_limit(TerminalState::Visible))
-        .unwrap();
-    assert_eq!(pending[0].1, "while hidden");
-    capture.acknowledge(pending[0].0).unwrap();
-    assert_eq!(capture.snapshot().unwrap().0.len(), 0);
-}
-
-#[test]
-fn process_log_buffer_reports_eviction_and_truncation() {
-    let capture = TerminalCapture::default();
-    for _ in 0..513 {
-        let mut writer = capture.make_writer();
-        writer.write_all(b"entry").unwrap();
-    }
-    let (records, dropped) = capture.snapshot().unwrap();
-    assert_eq!((records.len(), dropped), (512, 1));
-    let mut writer = capture.make_writer();
-    writer.write_all(&vec![b'x'; 9000]).unwrap();
-    drop(writer);
-    let (records, dropped) = capture.snapshot().unwrap();
-    assert_eq!(dropped, 2);
-    assert!(records.last().unwrap().1.ends_with(" [log truncated]"));
-}
-
-#[test]
-fn event_file_is_facet_ndjson_and_returns_write_failures() {
-    let record = result_record();
-    let mut bytes = Vec::new();
-    write_event(&mut bytes, &record).unwrap();
-    assert_eq!(bytes.last(), Some(&b'\n'));
-    let decoded: TelemetryRecord = facet_json::from_str(str::from_utf8(&bytes).unwrap()).unwrap();
-    assert_eq!(decoded, record);
-    assert!(write_event(Broken, &record).is_err());
-}
-
-#[test]
-fn inline_backend_inserts_safe_log_above_view() {
-    use ratatui::Terminal;
-    use ratatui::TerminalOptions;
-    use ratatui::Viewport;
-    use ratatui::backend::TestBackend;
-    use ratatui::widgets::Paragraph;
-    let mut terminal = Terminal::with_options(
-        TestBackend::new(48, 8),
-        TerminalOptions {
-            viewport: Viewport::Inline(3),
-        },
-    )
-    .unwrap();
-    terminal
-        .draw(|frame| frame.render_widget(Paragraph::new("overview"), frame.area()))
-        .unwrap();
-    print_above(&mut terminal, "log\u{1b}[31m line").unwrap();
-    terminal
-        .draw(|frame| frame.render_widget(Paragraph::new("overview"), frame.area()))
-        .unwrap();
-    let buffer = terminal.backend().buffer();
-    let visible = (0..buffer.area.height)
-        .map(|y| {
-            (0..buffer.area.width)
-                .map(|x| buffer[(x, y)].symbol())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(visible.contains("log\\u{1b}[31m line"));
-    assert!(visible.contains("overview"));
-}
-
-#[test]
-fn loopback_receiver_accepts_synthetic_protobuf_and_shuts_down() {
-    use std::sync::Arc;
-    use std::sync::Mutex;
-    use teamy_codex::telemetry::Correlation;
-    use teamy_codex::telemetry::terminal_view::detail_cache;
-    use teamy_tracing::telemetry::otlp_http::Receiver;
-    use teamy_tracing::telemetry::otlp_http::ReceiverLimits;
-    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-    runtime.block_on(async {
-        let store = Arc::new(Mutex::new(RecordStore::default()));
-        let receiver = Receiver::bind_loopback(0, ReceiverLimits::default(), Arc::clone(&store))
-            .await
-            .unwrap();
-        let address = receiver.address();
-        assert!(address.ip().is_loopback());
-        spawn_blocking(move || synthetic_sender::send(address.port()))
-            .await
-            .unwrap()
-            .unwrap();
-        let mut cursor = TelemetryCursor::default();
-        let text = {
-            let store_guard = store.lock().unwrap();
-            assert_eq!(cursor.take(&store_guard).len(), 2);
-            assert_eq!((cursor.results, cursor.decisions), (1, 1));
-            let (selected, related, link) = detail_update(&store_guard, 1, 100, None).unwrap();
-            assert_eq!(link.unwrap().correlation, Correlation::SourceUnknown);
-            detail_cache(
-                1,
-                100,
-                store_guard.stats(),
-                &selected,
-                related.as_ref(),
-                link,
-            )
-            .rows
-            .join("\n")
-        };
-        assert!(text.contains("Write-Output 'synthetic'"));
-        assert!(text.contains("Shell: PowerShell (powershell)"));
-        assert!(text.contains("Related codex.tool_decision"));
-        assert!(text.contains("producer source unknown"));
-        receiver.shutdown().await.unwrap();
-        let listener = TcpListener::bind(address).await.unwrap();
-        drop(listener);
-    });
 }
