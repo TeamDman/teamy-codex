@@ -1,14 +1,24 @@
-use super::{WebhookDelivery, WebhookSubscription};
+use super::WebhookDelivery;
+use super::WebhookSubscription;
+use super::verification_challenge::VerificationChallenge;
+use super::verification_response::VerificationResponse;
 use chrono::Utc;
-use eyre::{Result, bail, eyre};
-use reqwest::{Client, Response, StatusCode, Url, redirect};
-use serde_json::{Value, json};
-use std::net::{IpAddr, SocketAddr};
+use eyre::Result;
+use eyre::bail;
+use eyre::eyre;
+use reqwest::Client;
+use reqwest::Response;
+use reqwest::StatusCode;
+use reqwest::Url;
+use reqwest::redirect;
+use reqwest::retry;
+use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::Duration;
-use subtle::ConstantTimeEq;
 use tokio::net::lookup_host;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 const MAX_EVENT_SIZE: usize = 256 * 1024;
@@ -21,11 +31,6 @@ const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs
 pub struct HttpsWebhookDelivery;
 
 impl WebhookDelivery for HttpsWebhookDelivery {
-    #[expect(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        reason = "The Standard Webhooks callback challenge and response are JSON wire objects"
-    )]
     fn verify<'a>(
         &'a self,
         subscription: &'a WebhookSubscription,
@@ -33,10 +38,8 @@ impl WebhookDelivery for HttpsWebhookDelivery {
         Box::pin(async move {
             let challenge = Uuid::new_v4().to_string();
             let event_id = format!("msg_verification_{}", Uuid::new_v4());
-            let body = serde_json::to_vec(&json!({
-                "type": "verification",
-                "challenge": challenge,
-            }))?;
+            let body = facet_json::to_vec(&VerificationChallenge::new(&challenge))
+                .map_err(|_error| eyre!("could not encode webhook verification challenge"))?;
             let result =
                 timeout(ATTEMPT_TIMEOUT, async {
                     let mut response = Self::post(subscription, &event_id, &body).await?;
@@ -47,17 +50,14 @@ impl WebhookDelivery for HttpsWebhookDelivery {
                     while let Some(chunk) = response.chunk().await.map_err(|_error| {
                         eyre!("webhook verification response could not be read")
                     })? {
-                        if received.len() + chunk.len() > MAX_CHALLENGE_RESPONSE {
+                        if chunk.len() > MAX_CHALLENGE_RESPONSE - received.len() {
                             bail!("webhook verification response too large");
                         }
                         received.extend_from_slice(&chunk);
                     }
-                    let response: Value = serde_json::from_slice(&received)
+                    let response: VerificationResponse = facet_json::from_slice(&received)
                         .map_err(|_error| eyre!("invalid webhook verification response"))?;
-                    let echo = response["challenge"]
-                        .as_str()
-                        .ok_or_else(|| eyre!("missing webhook verification challenge"))?;
-                    if !bool::from(challenge.as_bytes().ct_eq(echo.as_bytes())) {
+                    if !response.matches_challenge(&challenge) {
                         bail!("webhook verification challenge did not match");
                     }
                     Ok(())
@@ -140,7 +140,7 @@ impl HttpsWebhookDelivery {
             .https_only(true)
             .redirect(redirect::Policy::none())
             .no_proxy()
-            .retry(reqwest::retry::never());
+            .retry(retry::never());
         if let Ok(ip) = literal.parse::<IpAddr>() {
             if !Self::public_address(ip) {
                 bail!("webhook destination address is not public");

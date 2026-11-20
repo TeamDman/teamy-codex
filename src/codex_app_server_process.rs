@@ -1,94 +1,55 @@
 //! Own a short-lived `codex app-server` child for bounded protocol operations.
 
-use crate::codex_app_server_stdio::{
-    AppServerStdio, MAX_CWD_BYTES, MAX_PROMPT_BYTES, MAX_THREAD_ID_BYTES, ThreadListPage,
-    TurnOutcome, send_turn_interrupt,
-};
-use eyre::{Context, ContextCompat, bail, eyre};
-use std::io::{self, BufReader, Write};
+mod app_server_active_turn;
+mod app_server_shared_child_stdin;
+mod app_server_supervised_result;
+mod app_server_thread_target;
+mod owned_app_server_child;
+
+use crate::active_threads::ActiveThreadsReport;
+use crate::active_threads::ActiveThreadsRequest;
+use crate::active_threads::inspect;
+use crate::codex_app_server_stdio::AppServerStdio;
+use crate::codex_app_server_stdio::AppServerThreadListPage;
+use crate::codex_app_server_stdio::AppServerTurnOutcome;
+use crate::codex_app_server_stdio::MAX_CWD_BYTES;
+use crate::codex_app_server_stdio::MAX_PROMPT_BYTES;
+use crate::codex_app_server_stdio::MAX_THREAD_ID_BYTES;
+use crate::codex_app_server_stdio::send_turn_interrupt;
+use crate::codex_app_server_websocket::AppServerProtocolIo;
+use crate::codex_app_server_websocket::connect;
+use app_server_active_turn::AppServerActiveTurn;
+use app_server_shared_child_stdin::AppServerSharedChildStdin;
+use app_server_supervised_result::AppServerSupervisedResult;
+pub use app_server_thread_target::AppServerThreadTarget;
+// Keep the previous public import available for existing callers.
+pub use app_server_thread_target::AppServerThreadTarget as ThreadTarget;
+use eyre::Context;
+use eyre::ContextCompat;
+use eyre::bail;
+use eyre::eyre;
+use owned_app_server_child::OwnedAppServerChild;
+use std::io::BufReader;
+use std::io::Write;
+use std::io::{self};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use teamy_cancellation::CancellationToken;
+use std::process::ChildStdin;
+use std::process::Command;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{self};
+use std::thread::Builder as ThreadBuilder;
+use std::time::Duration;
+use std::time::Instant;
+use teamy_cancellation::CancellationScope;
 
 const CANCELLATION_POLL: Duration = Duration::from_millis(50);
 const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
-
-struct SharedChildStdin(Arc<Mutex<ChildStdin>>);
-
-impl Write for SharedChildStdin {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut writer = self
-            .0
-            .lock()
-            .map_err(|_poison| io::Error::other("app-server stdin lock poisoned"))?;
-        // The adapter writes an entire JSONL frame in one call, so keeping
-        // this lock through write_all prevents interleaved request bytes.
-        writer.write_all(buf)?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0
-            .lock()
-            .map_err(|_poison| io::Error::other("app-server stdin lock poisoned"))?
-            .flush()
-    }
-}
-
-struct ActiveTurn {
-    thread_id: String,
-    turn_id: String,
-    interrupt_request: u64,
-}
-
-struct SupervisedResult<T> {
-    response: eyre::Result<T>,
-    interrupt_worker: Option<std::thread::JoinHandle<()>>,
-    interrupt_attempted: bool,
-}
-
-/// Select whether a controlled turn starts a persisted thread or resumes one.
-#[derive(Debug)]
-pub enum ThreadTarget {
-    Start { cwd: String },
-    Resume { thread_id: String },
-}
-
-#[derive(Debug)]
-struct OwnedChild {
-    child: Child,
-    reaped: bool,
-}
-
-impl OwnedChild {
-    fn terminate_and_reap(&mut self) -> eyre::Result<()> {
-        if self.child.try_wait()?.is_none()
-            && let Err(error) = self.child.kill()
-        {
-            // The child may exit between `try_wait` and `kill`.
-            if self.child.try_wait()?.is_none() {
-                return Err(error).wrap_err("could not terminate Codex app-server child");
-            }
-        }
-        self.child
-            .wait()
-            .wrap_err("could not reap Codex app-server child")?;
-        self.reaped = true;
-        Ok(())
-    }
-}
-
-impl Drop for OwnedChild {
-    fn drop(&mut self) {
-        if !self.reaped {
-            let _ = self.terminate_and_reap();
-        }
-    }
-}
 
 /// Spawn an owned app-server child, list one page, then terminate and reap it.
 /// The caller supplies the executable and arguments, allowing controlled
@@ -101,11 +62,11 @@ pub fn list_threads_owned(
     command: &mut Command,
     limit: u32,
     cursor: Option<String>,
-    cancellation_token: &CancellationToken,
-) -> eyre::Result<ThreadListPage> {
+    cancellation: &CancellationScope,
+) -> eyre::Result<AppServerThreadListPage> {
     run_owned(
         command,
-        cancellation_token,
+        cancellation,
         move |client, _, _| client.list_threads(limit, cursor.as_deref()),
         Some(Duration::from_secs(15)),
         false,
@@ -121,20 +82,20 @@ pub fn list_threads_owned(
 /// Returns an error if launch, protocol, cancellation, or cleanup fails.
 pub fn run_turn_owned(
     command: &mut Command,
-    target: ThreadTarget,
+    target: AppServerThreadTarget,
     prompt: String,
-    cancellation_token: &CancellationToken,
-) -> eyre::Result<TurnOutcome> {
+    cancellation: &CancellationScope,
+) -> eyre::Result<AppServerTurnOutcome> {
     if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
         bail!("prompt must contain 1 to {MAX_PROMPT_BYTES} bytes");
     }
     match &target {
-        ThreadTarget::Start { cwd } => {
+        AppServerThreadTarget::Start { cwd } => {
             if cwd.len() > MAX_CWD_BYTES || !Path::new(cwd).is_absolute() {
                 bail!("cwd must be an absolute path of at most {MAX_CWD_BYTES} bytes");
             }
         }
-        ThreadTarget::Resume { thread_id } => {
+        AppServerThreadTarget::Resume { thread_id } => {
             if thread_id.is_empty() || thread_id.len() > MAX_THREAD_ID_BYTES {
                 bail!("thread id must contain 1 to {MAX_THREAD_ID_BYTES} bytes");
             }
@@ -142,18 +103,18 @@ pub fn run_turn_owned(
     }
     run_owned(
         command,
-        cancellation_token,
+        cancellation,
         move |client, interrupt_requested, started| {
             let thread = match target {
-                ThreadTarget::Start { cwd } => client.start_thread(&cwd)?,
-                ThreadTarget::Resume { thread_id } => client.resume_thread(&thread_id)?,
+                AppServerThreadTarget::Start { cwd } => client.start_thread(&cwd)?,
+                AppServerThreadTarget::Resume { thread_id } => client.resume_thread(&thread_id)?,
             };
             client.run_turn_with_started(
                 &thread,
                 &prompt,
                 interrupt_requested,
                 |thread_id, turn_id, interrupt_request_id| {
-                    let _ = started.send(ActiveTurn {
+                    let _ = started.send(AppServerActiveTurn {
                         thread_id: thread_id.to_owned(),
                         turn_id: turn_id.to_owned(),
                         interrupt_request: interrupt_request_id,
@@ -176,9 +137,9 @@ pub fn observe_threads(
     bin: Option<&str>,
     home: Option<&str>,
     socket: Option<&str>,
-    request: crate::active_threads::ActiveThreadsRequest,
-    cancellation: &CancellationToken,
-) -> eyre::Result<crate::active_threads::ActiveThreadsReport> {
+    request: ActiveThreadsRequest,
+    cancellation: &CancellationScope,
+) -> eyre::Result<ActiveThreadsReport> {
     if request.limit == Some(0) {
         bail!("--limit must be greater than zero");
     }
@@ -202,7 +163,7 @@ pub fn observe_threads(
     match run_owned(
         &mut command,
         cancellation,
-        move |client, _, _| crate::active_threads::inspect(client, &request),
+        move |client, _, _| inspect(client, &request),
         Some(Duration::from_secs(15)),
         true,
         !isolated,
@@ -213,7 +174,7 @@ pub fn observe_threads(
             // Classify without emitting private protocol payloads. Decode bugs must
             // remain distinct from source unavailability.
             let message = error.to_string();
-            let mut report = crate::active_threads::ActiveThreadsReport::disconnected(isolated);
+            let mut report = ActiveThreadsReport::disconnected(isolated);
             if message.contains("observer RPC rejected") {
                 report.coverage.connection = "connected".into();
                 report
@@ -244,7 +205,7 @@ pub fn observe_threads(
 
 fn run_owned<T, F>(
     command: &mut Command,
-    cancellation_token: &CancellationToken,
+    cancellation: &CancellationScope,
     operation: F,
     timeout: Option<Duration>,
     observer: bool,
@@ -255,19 +216,19 @@ where
     F: FnOnce(
             &mut AppServerStdio<Box<dyn io::BufRead + Send>, Box<dyn Write + Send>>,
             &AtomicBool,
-            &mpsc::SyncSender<ActiveTurn>,
+            &mpsc::SyncSender<AppServerActiveTurn>,
         ) -> eyre::Result<T>
         + Send
         + 'static,
 {
-    cancellation_token.bail_if_cancelled()?;
+    cancellation.bail_if_cancelled()?;
     let child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .wrap_err("could not launch Codex app-server")?;
-    let mut child = OwnedChild {
+    let mut child = OwnedAppServerChild {
         child,
         reaped: false,
     };
@@ -290,17 +251,17 @@ where
     // The protocol reader may block on stdout. A separate, frame-atomic
     // writer can request an interrupt without taking ownership from it.
     let shared_stdin = Arc::new(Mutex::new(stdin));
-    let protocol_stdin = SharedChildStdin(Arc::clone(&shared_stdin));
+    let protocol_stdin = AppServerSharedChildStdin(Arc::clone(&shared_stdin));
     let interrupt_requested = Arc::new(AtomicBool::new(false));
     let protocol_interrupt = Arc::clone(&interrupt_requested);
     let (started_sender, started_receiver) = mpsc::sync_channel(1);
     let (sender, receiver) = mpsc::sync_channel(1);
-    let protocol_worker = std::thread::Builder::new()
+    let protocol_worker = ThreadBuilder::new()
         .name("codex-app-server-stdio".to_owned())
         .spawn(move || {
             let result = (|| {
-                let (reader, writer): crate::codex_app_server_websocket::ProtocolIo = if websocket {
-                    crate::codex_app_server_websocket::connect(stdout, protocol_stdin)?
+                let (reader, writer): AppServerProtocolIo = if websocket {
+                    connect(stdout, protocol_stdin)?
                 } else {
                     (Box::new(BufReader::new(stdout)), Box::new(protocol_stdin))
                 };
@@ -316,12 +277,12 @@ where
             let _ = sender.send(result);
         })
         .wrap_err("could not start app-server protocol reader")?;
-    let stderr_worker = std::thread::Builder::new()
+    let stderr_worker = ThreadBuilder::new()
         .name("codex-app-server-stderr".to_owned())
         .spawn(move || io::copy(&mut stderr, &mut io::sink()))
         .wrap_err("could not start app-server stderr drainer")?;
 
-    let SupervisedResult {
+    let AppServerSupervisedResult {
         response,
         interrupt_worker,
         interrupt_attempted,
@@ -330,7 +291,7 @@ where
         &started_receiver,
         &shared_stdin,
         &interrupt_requested,
-        cancellation_token,
+        cancellation,
         timeout,
     );
 
@@ -348,19 +309,19 @@ where
         .map_err(|_panic| eyre!("app-server stderr drainer panicked"))?
         .wrap_err("could not drain app-server stderr")?;
     if !interrupt_attempted {
-        cancellation_token.bail_if_cancelled()?;
+        cancellation.bail_if_cancelled()?;
     }
     response
 }
 
 fn supervise<T>(
     receiver: &mpsc::Receiver<eyre::Result<T>>,
-    started_receiver: &mpsc::Receiver<ActiveTurn>,
+    started_receiver: &mpsc::Receiver<AppServerActiveTurn>,
     shared_stdin: &Arc<Mutex<ChildStdin>>,
     interrupt_requested: &Arc<AtomicBool>,
-    cancellation_token: &CancellationToken,
+    cancellation: &CancellationScope,
     timeout: Option<Duration>,
-) -> SupervisedResult<T> {
+) -> AppServerSupervisedResult<T> {
     let (interrupt_sender, interrupt_receiver) = mpsc::sync_channel(1);
     let mut active_turn = None;
     let mut interrupt_deadline = None;
@@ -383,19 +344,19 @@ fn supervise<T>(
             active_turn = Some(started);
         }
         if interrupt_deadline.is_none() {
-            if let Err(error) = cancellation_token.bail_if_cancelled() {
-                let Some(ActiveTurn {
+            if let Err(error) = cancellation.bail_if_cancelled() {
+                let Some(AppServerActiveTurn {
                     thread_id,
                     turn_id,
                     interrupt_request,
                 }) = active_turn.take()
                 else {
-                    break Err(error);
+                    break Err(error.into());
                 };
                 interrupt_requested.store(true, Ordering::Release);
-                let mut writer = SharedChildStdin(Arc::clone(shared_stdin));
+                let mut writer = AppServerSharedChildStdin(Arc::clone(shared_stdin));
                 let result_sender = interrupt_sender.clone();
-                match std::thread::Builder::new()
+                match ThreadBuilder::new()
                     .name("codex-app-server-interrupt".to_owned())
                     .spawn(move || {
                         let result = send_turn_interrupt(
@@ -436,7 +397,7 @@ fn supervise<T>(
             }
         }
     };
-    SupervisedResult {
+    AppServerSupervisedResult {
         response,
         interrupt_worker,
         interrupt_attempted: interrupt_deadline.is_some(),
@@ -445,10 +406,16 @@ fn supervise<T>(
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{ThreadTarget, list_threads_owned, run_turn_owned};
-    use crate::codex_app_server_stdio::TurnFinalStatus;
+    use super::AppServerThreadTarget;
+    use super::list_threads_owned;
+    use super::run_turn_owned;
+    use crate::codex_app_server_stdio::AppServerTurnFinalStatus;
+    use std::env::current_dir;
     use std::process::Command;
-    use std::time::{Duration, Instant};
+    use std::thread::sleep;
+    use std::thread::spawn;
+    use std::time::Duration;
+    use std::time::Instant;
     use teamy_cancellation::CancellationToken;
 
     fn fake_server(script: &str) -> Command {
@@ -465,7 +432,9 @@ mod tests {
              [Console]::Out.WriteLine('{\"id\":2,\"result\":{\"data\":[{\"id\":\"thr_test\",\"name\":\"Test\",\"createdAt\":42}],\"nextCursor\":\"more\"}}'); \
              [Console]::In.ReadToEnd() | Out-Null",
         );
-        let page = list_threads_owned(&mut command, 1, None, &CancellationToken::new()).unwrap();
+        let page = CancellationToken::new()
+            .with_scope(|cancellation| list_threads_owned(&mut command, 1, None, &cancellation))
+            .unwrap();
         assert_eq!(page.data.len(), 1);
         assert_eq!(page.data[0].id, "thr_test");
         assert_eq!(page.data[0].name.as_deref(), Some("Test"));
@@ -477,12 +446,13 @@ mod tests {
         let mut command = fake_server("$null = [Console]::In.ReadLine(); Start-Sleep -Seconds 30");
         let cancellation_token = CancellationToken::new();
         let cancel_from_thread = cancellation_token.clone();
-        let cancel_worker = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
+        let cancel_worker = spawn(move || {
+            sleep(Duration::from_millis(500));
             cancel_from_thread.request_cancel("test cancellation");
         });
         let started = Instant::now();
-        let result = list_threads_owned(&mut command, 1, None, &cancellation_token);
+        let result = cancellation_token
+            .with_scope(|cancellation| list_threads_owned(&mut command, 1, None, &cancellation));
         cancel_worker.join().unwrap();
         let _error = result.expect_err("cancelled fake server must stop");
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -499,18 +469,21 @@ mod tests {
              [Console]::Out.WriteLine('{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr_fake\",\"turn\":{\"id\":\"turn_fake\",\"status\":\"completed\"}}}'); \
              [Console]::In.ReadToEnd() | Out-Null",
         );
-        let cwd = std::env::current_dir().unwrap();
-        let outcome = run_turn_owned(
-            &mut command,
-            ThreadTarget::Start {
-                cwd: cwd.to_str().unwrap().to_owned(),
-            },
-            "Describe the fixture".to_owned(),
-            &CancellationToken::new(),
-        )
-        .unwrap();
+        let cwd = current_dir().unwrap();
+        let outcome = CancellationToken::new()
+            .with_scope(|cancellation| {
+                run_turn_owned(
+                    &mut command,
+                    AppServerThreadTarget::Start {
+                        cwd: cwd.to_str().unwrap().to_owned(),
+                    },
+                    "Describe the fixture".to_owned(),
+                    &cancellation,
+                )
+            })
+            .unwrap();
         assert_eq!(outcome.thread_id, "thr_fake");
-        assert_eq!(outcome.status, TurnFinalStatus::Completed);
+        assert_eq!(outcome.status, AppServerTurnFinalStatus::Completed);
     }
 
     #[test]
@@ -529,23 +502,26 @@ mod tests {
         );
         let cancellation_token = CancellationToken::new();
         let cancel_from_thread = cancellation_token.clone();
-        let cancel_worker = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(1));
+        let cancel_worker = spawn(move || {
+            sleep(Duration::from_secs(1));
             cancel_from_thread.request_cancel("test graceful interruption");
         });
         let started = Instant::now();
-        let outcome = run_turn_owned(
-            &mut command,
-            ThreadTarget::Resume {
-                thread_id: "thr_fake".to_owned(),
-            },
-            "Continue".to_owned(),
-            &cancellation_token,
-        )
-        .unwrap();
+        let outcome = cancellation_token
+            .with_scope(|cancellation| {
+                run_turn_owned(
+                    &mut command,
+                    AppServerThreadTarget::Resume {
+                        thread_id: "thr_fake".to_owned(),
+                    },
+                    "Continue".to_owned(),
+                    &cancellation,
+                )
+            })
+            .unwrap();
         cancel_worker.join().unwrap();
         assert_eq!(outcome.turn_id, "turn_fake");
-        assert_eq!(outcome.status, TurnFinalStatus::Interrupted);
+        assert_eq!(outcome.status, AppServerTurnFinalStatus::Interrupted);
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
@@ -561,19 +537,21 @@ mod tests {
         );
         let cancellation_token = CancellationToken::new();
         let cancel_from_thread = cancellation_token.clone();
-        let cancel_worker = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(1));
+        let cancel_worker = spawn(move || {
+            sleep(Duration::from_secs(1));
             cancel_from_thread.request_cancel("test turn cancellation");
         });
         let started = Instant::now();
-        let result = run_turn_owned(
-            &mut command,
-            ThreadTarget::Resume {
-                thread_id: "thr_fake".to_owned(),
-            },
-            "Continue".to_owned(),
-            &cancellation_token,
-        );
+        let result = cancellation_token.with_scope(|cancellation| {
+            run_turn_owned(
+                &mut command,
+                AppServerThreadTarget::Resume {
+                    thread_id: "thr_fake".to_owned(),
+                },
+                "Continue".to_owned(),
+                &cancellation,
+            )
+        });
         cancel_worker.join().unwrap();
         let error = result.unwrap_err();
         assert!(

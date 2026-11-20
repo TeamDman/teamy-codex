@@ -1,17 +1,22 @@
-use super::{DeliveryPhase, JobId, JobPhase, JobStatus};
+use super::DeliveryPhase;
+use super::JobId;
+use super::JobPhase;
+use super::JobPrompt;
+use super::JobReply;
+use super::JobStatus;
+use super::claim_id::ClaimId;
 use std::time::Instant;
-use uuid::Uuid;
 
 pub(super) struct JobRecord {
     pub status: JobStatus,
-    pub claim: Option<Uuid>,
-    pub prompt: String,
-    pub reply: Option<String>,
+    pub claim: Option<ClaimId>,
+    pub prompt: Option<JobPrompt>,
+    pub reply: Option<JobReply>,
     submitted_at: Instant,
 }
 
 impl JobRecord {
-    pub fn new(id: JobId, prompt: String) -> Self {
+    pub fn new(id: JobId, prompt: JobPrompt) -> Self {
         Self {
             status: JobStatus {
                 id,
@@ -22,7 +27,7 @@ impl JobRecord {
                 completion_elapsed_ms: None,
             },
             claim: None,
-            prompt,
+            prompt: Some(prompt),
             reply: None,
             submitted_at: Instant::now(),
         }

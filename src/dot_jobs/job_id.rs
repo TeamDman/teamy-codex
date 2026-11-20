@@ -1,17 +1,15 @@
+use arbitrary::Arbitrary;
+use arbitrary::Unstructured;
 use facet::Facet;
-use serde::{Deserialize, Serialize};
-use std::fmt::{self, Display, Formatter};
+use std::fmt::Display;
+use std::fmt::Formatter;
+use std::fmt::{self};
 use std::str::FromStr;
 use uuid::Uuid;
 
 /// Identifies one job across submission, event delivery and completion.
-#[expect(
-    clippy::unsafe_derive_deserialize,
-    reason = "The generated Facet implementation uses unsafe internally, and deserialization validates the wire fields"
-)]
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Facet, Hash, PartialEq, Serialize)]
-#[facet(transparent)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Copy, Debug, Eq, Facet, Hash, PartialEq)]
+#[facet(opaque, proxy = String)]
 pub struct JobId(Uuid);
 
 impl JobId {
@@ -42,8 +40,14 @@ impl TryFrom<String> for JobId {
     }
 }
 
-impl From<JobId> for String {
-    fn from(id: JobId) -> Self {
+impl From<&JobId> for String {
+    fn from(id: &JobId) -> Self {
         id.to_string()
+    }
+}
+
+impl<'a> Arbitrary<'a> for JobId {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        Ok(Self(Uuid::from_u128(u128::arbitrary(u)?)))
     }
 }

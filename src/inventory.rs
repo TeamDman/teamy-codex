@@ -1,19 +1,55 @@
+mod inventory_cwd_filter;
+#[cfg(test)]
+mod inventory_fixture_task;
+mod inventory_manifest;
+mod inventory_manifest_counts;
+mod inventory_manifest_cwd_filter;
+mod inventory_manifest_file;
+mod inventory_manifest_query;
+mod inventory_manifest_rows;
+mod inventory_manifest_sqlite;
+mod inventory_manifest_sqlite_column;
+mod inventory_manifest_tool;
+mod inventory_query;
+mod inventory_query_result;
+mod inventory_request;
+mod inventory_row;
+mod inventory_sqlite_row;
+
 use chrono::DateTime;
 use chrono::Utc;
 use eyre::Context;
 use eyre::ContextCompat;
 use eyre::bail;
-use facet::Facet;
+use inventory_cwd_filter::InventoryCwdFilter;
+use inventory_manifest::InventoryManifest;
+use inventory_manifest_counts::InventoryManifestCounts;
+use inventory_manifest_cwd_filter::InventoryManifestCwdFilter;
+use inventory_manifest_file::InventoryManifestFile;
+use inventory_manifest_query::InventoryManifestQuery;
+use inventory_manifest_rows::InventoryManifestRows;
+use inventory_manifest_sqlite::InventoryManifestSqlite;
+use inventory_manifest_sqlite_column::InventoryManifestSqliteColumn;
+use inventory_manifest_tool::InventoryManifestTool;
+use inventory_query::InventoryQuery;
+use inventory_query_result::InventoryQueryResult;
+pub use inventory_request::InventoryRequest;
+pub use inventory_row::InventoryRow;
+use inventory_sqlite_row::InventorySqliteRow;
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
 use sha2::Digest;
 use sha2::Sha256;
 use std::collections::BTreeSet;
+use std::env::current_exe;
+use std::ffi::OsStr;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::path::absolute;
+use std::process;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 #[cfg(windows)]
@@ -31,179 +67,6 @@ const LAST_ACTIVITY_SEMANTICS: &str = "maximum normalized nonzero value across r
 const INVENTORY_ORDERING: &str = "last_activity_ms descending, then task_id ascending";
 const CANONICAL_ROWS_FORMAT: &str =
     "UTF-8 facet-json compact JSON array in declared field order after inventory ordering";
-
-#[derive(Debug)]
-pub struct InventoryRequest {
-    pub active_since: String,
-    pub cwd_under: Vec<String>,
-    pub include_archived: bool,
-    pub limit: Option<usize>,
-    pub manifest_path: PathBuf,
-    pub overwrite_manifest: bool,
-}
-
-#[derive(Clone, Facet, Debug, Eq, PartialEq)]
-pub struct InventoryRow {
-    pub task_id: String,
-    pub title: String,
-    pub cwd: String,
-    pub last_activity_ms: i64,
-    pub last_activity_source: String,
-    pub archived: bool,
-    pub pinned: bool,
-    pub agent_role: Option<String>,
-    pub agent_path: Option<String>,
-    pub agent_name: Option<String>,
-    pub model: Option<String>,
-    pub reasoning_effort: Option<String>,
-    pub tokens_used: Option<i64>,
-    pub source: Option<String>,
-    pub thread_source: Option<String>,
-}
-
-#[derive(Facet, Debug)]
-struct InventoryManifest {
-    format_version: u32,
-    kind: String,
-    generated_at: String,
-    generated_at_ms: i64,
-    query: InventoryQueryManifest,
-    sqlite: InventorySqliteManifest,
-    counts: InventoryCountsManifest,
-    rows: InventoryRowsManifest,
-    tool: InventoryToolManifest,
-}
-
-#[derive(Facet, Debug)]
-struct InventoryQueryManifest {
-    active_since: String,
-    active_since_source: String,
-    active_since_duration_ms: i64,
-    cutoff_ms: i64,
-    cutoff_source: String,
-    cutoff_inclusive: bool,
-    cwd_under: Vec<InventoryCwdFilterManifest>,
-    cwd_under_semantics: String,
-    include_archived: bool,
-    include_archived_source: String,
-    limit: Option<u64>,
-    limit_source: String,
-    last_activity_semantics: String,
-    ordering: String,
-}
-
-#[derive(Facet, Debug)]
-struct InventoryCwdFilterManifest {
-    input: String,
-    normalized: String,
-    source: String,
-}
-
-#[derive(Facet, Debug)]
-struct InventorySqliteManifest {
-    open_mode: String,
-    sqlite_version: String,
-    journal_mode: String,
-    user_version: i64,
-    schema_version: i64,
-    data_version: i64,
-    database_file: InventoryFileManifest,
-    wal_file: InventoryFileManifest,
-    shm_file: InventoryFileManifest,
-    threads_schema_sql_sha256: String,
-    threads_columns: Vec<InventorySqliteColumnManifest>,
-}
-
-#[derive(Facet, Debug)]
-struct InventoryFileManifest {
-    path: String,
-    exists: bool,
-    size_bytes: Option<u64>,
-    modified_unix_ms: Option<i64>,
-}
-
-#[derive(Clone, Facet, Debug)]
-struct InventorySqliteColumnManifest {
-    ordinal: i64,
-    name: String,
-    declared_type: String,
-    not_null: bool,
-    primary_key: bool,
-}
-
-#[derive(Facet, Debug)]
-struct InventoryCountsManifest {
-    matched: u64,
-    returned: u64,
-    truncated: u64,
-}
-
-#[derive(Facet, Debug)]
-struct InventoryRowsManifest {
-    canonicalization: String,
-    sha256: String,
-}
-
-#[derive(Facet, Debug)]
-struct InventoryToolManifest {
-    package_name: String,
-    package_version: String,
-    repository_url: String,
-    repository_root: String,
-    revision: String,
-    branch: String,
-    worktree_status: String,
-    build_timestamp_unix: String,
-    build_target: String,
-    build_profile: String,
-    rustc_version: String,
-    executable: InventoryFileManifest,
-}
-
-#[derive(Debug)]
-struct NormalizedCwdFilter {
-    input: String,
-    normalized: String,
-    path: PathBuf,
-}
-
-#[derive(Debug)]
-struct InventoryQuery<'a> {
-    cutoff_ms: i64,
-    cwd_under: &'a [NormalizedCwdFilter],
-    include_archived: bool,
-    limit: Option<usize>,
-}
-
-#[derive(Debug)]
-struct InventoryQueryResult {
-    rows: Vec<InventoryRow>,
-    matched_count: usize,
-    truncated_count: usize,
-}
-
-#[derive(Debug)]
-struct RawInventoryRow {
-    task_id: String,
-    title: String,
-    cwd: String,
-    recency_at_ms: Option<i64>,
-    recency_at: Option<i64>,
-    updated_at_ms: Option<i64>,
-    updated_at: Option<i64>,
-    created_at_ms: Option<i64>,
-    created_at: Option<i64>,
-    archived: bool,
-    pinned: bool,
-    agent_role: Option<String>,
-    agent_path: Option<String>,
-    agent_name: Option<String>,
-    model: Option<String>,
-    reasoning_effort: Option<String>,
-    tokens_used: Option<i64>,
-    source: Option<String>,
-    thread_source: Option<String>,
-}
 
 /// Capture a bounded, read-only task inventory and atomically write its audit manifest.
 ///
@@ -265,7 +128,7 @@ pub fn capture_inventory(
         kind: String::from("teamy-codex-thread-inventory"),
         generated_at,
         generated_at_ms,
-        query: InventoryQueryManifest {
+        query: InventoryManifestQuery {
             active_since: request.active_since.clone(),
             active_since_source: String::from("command-line:--active-since"),
             active_since_duration_ms,
@@ -276,7 +139,7 @@ pub fn capture_inventory(
             cutoff_inclusive: true,
             cwd_under: cwd_under
                 .iter()
-                .map(|filter| InventoryCwdFilterManifest {
+                .map(|filter| InventoryManifestCwdFilter {
                     input: filter.input.clone(),
                     normalized: filter.normalized.clone(),
                     source: String::from("command-line:--cwd-under"),
@@ -301,12 +164,12 @@ pub fn capture_inventory(
             ordering: String::from(INVENTORY_ORDERING),
         },
         sqlite: sqlite_manifest(&connection, &database_path, columns)?,
-        counts: InventoryCountsManifest {
+        counts: InventoryManifestCounts {
             matched: query_result.matched_count as u64,
             returned: query_result.rows.len() as u64,
             truncated: query_result.truncated_count as u64,
         },
-        rows: InventoryRowsManifest {
+        rows: InventoryManifestRows {
             canonicalization: String::from(CANONICAL_ROWS_FORMAT),
             sha256: rows_sha256,
         },
@@ -339,11 +202,11 @@ fn open_state_database_read_only(path: &Path) -> eyre::Result<Connection> {
 
 fn load_threads_columns(
     connection: &Connection,
-) -> eyre::Result<Vec<InventorySqliteColumnManifest>> {
+) -> eyre::Result<Vec<InventoryManifestSqliteColumn>> {
     let mut statement = connection.prepare("PRAGMA table_info(threads)")?;
     let columns = statement
         .query_map([], |row| {
-            Ok(InventorySqliteColumnManifest {
+            Ok(InventoryManifestSqliteColumn {
                 ordinal: row.get(0)?,
                 name: row.get(1)?,
                 declared_type: row.get(2)?,
@@ -360,7 +223,7 @@ fn load_threads_columns(
 
 fn query_inventory(
     connection: &Connection,
-    columns: &[InventorySqliteColumnManifest],
+    columns: &[InventoryManifestSqliteColumn],
     query: &InventoryQuery<'_>,
 ) -> eyre::Result<InventoryQueryResult> {
     let column_names = columns
@@ -416,7 +279,7 @@ fn query_inventory(
     let mut statement = connection.prepare(&sql)?;
     let raw_rows = statement
         .query_map([], |row| {
-            Ok(RawInventoryRow {
+            Ok(InventorySqliteRow {
                 task_id: row.get(0)?,
                 title: row.get(1)?,
                 cwd: row.get(2)?,
@@ -474,7 +337,7 @@ fn optional_column(
     }
 }
 
-fn inventory_row(raw: RawInventoryRow, query: &InventoryQuery<'_>) -> Option<InventoryRow> {
+fn inventory_row(raw: InventorySqliteRow, query: &InventoryQuery<'_>) -> Option<InventoryRow> {
     if raw.archived && !query.include_archived {
         return None;
     }
@@ -504,7 +367,7 @@ fn inventory_row(raw: RawInventoryRow, query: &InventoryQuery<'_>) -> Option<Inv
     })
 }
 
-fn last_activity(raw: &RawInventoryRow) -> Option<(i64, &'static str)> {
+fn last_activity(raw: &InventorySqliteRow) -> Option<(i64, &'static str)> {
     [
         (raw.recency_at_ms, "recency_at_ms"),
         (raw.recency_at, "recency_at"),
@@ -527,7 +390,7 @@ fn normalize_epoch_milliseconds(value: Option<i64>) -> Option<i64> {
     }
 }
 
-fn normalize_cwd_filters(raw_filters: &[String]) -> eyre::Result<Vec<NormalizedCwdFilter>> {
+fn normalize_cwd_filters(raw_filters: &[String]) -> eyre::Result<Vec<InventoryCwdFilter>> {
     raw_filters
         .iter()
         .map(|input| {
@@ -535,7 +398,7 @@ fn normalize_cwd_filters(raw_filters: &[String]) -> eyre::Result<Vec<NormalizedC
                 bail!("--cwd-under must not be empty");
             }
             let path = absolute_path(Path::new(normalize_extended_path(input)))?;
-            Ok(NormalizedCwdFilter {
+            Ok(InventoryCwdFilter {
                 input: input.clone(),
                 normalized: display_path(&path),
                 path,
@@ -544,7 +407,7 @@ fn normalize_cwd_filters(raw_filters: &[String]) -> eyre::Result<Vec<NormalizedC
         .collect()
 }
 
-fn cwd_matches(cwd: &str, filters: &[NormalizedCwdFilter]) -> bool {
+fn cwd_matches(cwd: &str, filters: &[InventoryCwdFilter]) -> bool {
     if filters.is_empty() {
         return true;
     }
@@ -564,13 +427,13 @@ fn path_starts_with(path: &Path, base: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn component_eq(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
+fn component_eq(left: &OsStr, right: &OsStr) -> bool {
     left.to_string_lossy()
         .eq_ignore_ascii_case(&right.to_string_lossy())
 }
 
 #[cfg(not(windows))]
-fn component_eq(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
+fn component_eq(left: &OsStr, right: &OsStr) -> bool {
     left == right
 }
 
@@ -582,8 +445,8 @@ fn semantic_rows_sha256(rows: &[InventoryRow]) -> eyre::Result<String> {
 fn sqlite_manifest(
     connection: &Connection,
     database_path: &Path,
-    columns: Vec<InventorySqliteColumnManifest>,
-) -> eyre::Result<InventorySqliteManifest> {
+    columns: Vec<InventoryManifestSqliteColumn>,
+) -> eyre::Result<InventoryManifestSqlite> {
     let sqlite_version = connection.query_row("SELECT sqlite_version()", [], |row| row.get(0))?;
     let journal_mode = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     let user_version = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -596,7 +459,7 @@ fn sqlite_manifest(
             |row| row.get(0),
         )
         .context("threads table has no sqlite_master schema entry")?;
-    Ok(InventorySqliteManifest {
+    Ok(InventoryManifestSqlite {
         open_mode: String::from("SQLITE_OPEN_READ_ONLY with PRAGMA query_only=ON"),
         sqlite_version,
         journal_mode,
@@ -611,10 +474,9 @@ fn sqlite_manifest(
     })
 }
 
-fn tool_manifest() -> eyre::Result<InventoryToolManifest> {
-    let executable_path =
-        std::env::current_exe().wrap_err("failed to resolve current executable")?;
-    Ok(InventoryToolManifest {
+fn tool_manifest() -> eyre::Result<InventoryManifestTool> {
+    let executable_path = current_exe().wrap_err("failed to resolve current executable")?;
+    Ok(InventoryManifestTool {
         package_name: String::from(env!("CARGO_PKG_NAME")),
         package_version: String::from(env!("CARGO_PKG_VERSION")),
         repository_url: String::from(env!("GIT_REPOSITORY_URL")),
@@ -630,15 +492,15 @@ fn tool_manifest() -> eyre::Result<InventoryToolManifest> {
     })
 }
 
-fn file_manifest(path: &Path) -> InventoryFileManifest {
+fn file_manifest(path: &Path) -> InventoryManifestFile {
     match fs::metadata(path) {
-        Ok(metadata) => InventoryFileManifest {
+        Ok(metadata) => InventoryManifestFile {
             path: display_path(path),
             exists: true,
             size_bytes: Some(metadata.len()),
             modified_unix_ms: metadata.modified().ok().and_then(system_time_milliseconds),
         },
-        Err(_) => InventoryFileManifest {
+        Err(_) => InventoryManifestFile {
             path: display_path(path),
             exists: false,
             size_bytes: None,
@@ -743,13 +605,12 @@ fn temporary_path(path: &Path) -> PathBuf {
     );
     path.with_file_name(format!(
         ".{file_name}.teamy-codex-{}-{suffix}.tmp",
-        std::process::id()
+        process::id()
     ))
 }
 
 fn absolute_path(path: &Path) -> eyre::Result<PathBuf> {
-    std::path::absolute(path)
-        .wrap_err_with(|| format!("failed to make path absolute: {}", path.display()))
+    absolute(path).wrap_err_with(|| format!("failed to make path absolute: {}", path.display()))
 }
 
 fn normalize_extended_path(path: &str) -> &str {
@@ -762,21 +623,12 @@ fn display_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::inventory_fixture_task::InventoryFixtureTask;
     use super::*;
     use rusqlite::params;
+    use std::env::temp_dir;
 
     const CUTOFF_MS: i64 = 1_700_000_000_000;
-
-    #[derive(Debug)]
-    struct FixtureTask<'a> {
-        id: &'a str,
-        cwd: &'a Path,
-        recency_at_ms: Option<i64>,
-        updated_at_ms: Option<i64>,
-        updated_at: Option<i64>,
-        archived: bool,
-        pinned: bool,
-    }
 
     #[test]
     #[expect(
@@ -785,12 +637,12 @@ mod tests {
     )]
     fn inventory_applies_boundaries_normalization_filters_metadata_order_and_limit() {
         let connection = fixture_connection();
-        let root = std::env::temp_dir().join("teamy-codex-inventory-fixture");
-        let other_root = std::env::temp_dir().join("teamy-codex-inventory-other");
+        let root = temp_dir().join("teamy-codex-inventory-fixture");
+        let other_root = temp_dir().join("teamy-codex-inventory-other");
         let outside = PathBuf::from(format!("{}-outside", root.to_string_lossy()));
         insert_fixture(
             &connection,
-            &FixtureTask {
+            &InventoryFixtureTask {
                 id: "boundary",
                 cwd: &root.join("boundary"),
                 recency_at_ms: None,
@@ -802,7 +654,7 @@ mod tests {
         );
         insert_fixture(
             &connection,
-            &FixtureTask {
+            &InventoryFixtureTask {
                 id: "before",
                 cwd: &root.join("before"),
                 recency_at_ms: Some(CUTOFF_MS - 1),
@@ -815,7 +667,7 @@ mod tests {
         for id in ["tie-a", "tie-b"] {
             insert_fixture(
                 &connection,
-                &FixtureTask {
+                &InventoryFixtureTask {
                     id,
                     cwd: &root.join(id),
                     recency_at_ms: Some(CUTOFF_MS + 2_000),
@@ -828,7 +680,7 @@ mod tests {
         }
         insert_fixture(
             &connection,
-            &FixtureTask {
+            &InventoryFixtureTask {
                 id: "max-normalized",
                 cwd: &other_root.join("max"),
                 recency_at_ms: Some(CUTOFF_MS + 500),
@@ -840,7 +692,7 @@ mod tests {
         );
         insert_fixture(
             &connection,
-            &FixtureTask {
+            &InventoryFixtureTask {
                 id: "prefix-is-not-under",
                 cwd: &outside,
                 recency_at_ms: Some(CUTOFF_MS + 9_000),
@@ -852,7 +704,7 @@ mod tests {
         );
         insert_fixture(
             &connection,
-            &FixtureTask {
+            &InventoryFixtureTask {
                 id: "archived",
                 cwd: &root.join("archived"),
                 recency_at_ms: Some(CUTOFF_MS + 3_000),
@@ -921,10 +773,10 @@ mod tests {
     #[test]
     fn unchanged_inventory_runs_have_the_same_semantic_row_digest() {
         let connection = fixture_connection();
-        let root = std::env::temp_dir().join("teamy-codex-inventory-digest");
+        let root = temp_dir().join("teamy-codex-inventory-digest");
         insert_fixture(
             &connection,
-            &FixtureTask {
+            &InventoryFixtureTask {
                 id: "stable",
                 cwd: &root,
                 recency_at_ms: Some(CUTOFF_MS),
@@ -955,9 +807,9 @@ mod tests {
 
     #[test]
     fn atomic_manifest_refuses_and_then_explicitly_replaces() {
-        let root = std::env::temp_dir().join(format!(
+        let root = temp_dir().join(format!(
             "teamy-codex-inventory-manifest-test-{}-{}",
-            std::process::id(),
+            process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .expect("fixture clock should follow Unix epoch")
@@ -1012,7 +864,7 @@ mod tests {
         connection
     }
 
-    fn insert_fixture(connection: &Connection, task: &FixtureTask<'_>) {
+    fn insert_fixture(connection: &Connection, task: &InventoryFixtureTask<'_>) {
         connection
             .execute(
                 "INSERT INTO threads (

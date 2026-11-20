@@ -19,6 +19,10 @@ disallowed-types = [
 ]
 
 disallowed-macros = [
-  { path = "std::ptr::addr_of_mut", reason = "Use `&raw mut` or `&const` instead." },
-  { path = "serde_json::json", reason = "Use facet_json value construction or typed Facet models instead." },
+    { path = "std::print", reason = "Send diagnostics through tracing; render command results into a caller-supplied std::io::Write sink." },
+    { path = "std::println", reason = "Send diagnostics through tracing; render command results into a caller-supplied std::io::Write sink." },
+    { path = "std::eprint", reason = "Send diagnostics through tracing so filters, log files and terminal ownership apply." },
+    { path = "std::eprintln", reason = "Send diagnostics through tracing so filters, log files and terminal ownership apply." },
+    { path = "std::ptr::addr_of_mut", reason = "Use `&raw mut` or `&const` instead." },
+    { path = "serde_json::json", reason = "Use facet_json value construction or typed Facet models instead." },
 ]

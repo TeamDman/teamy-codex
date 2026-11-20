@@ -1,25 +1,45 @@
 //! Headless tray owner: the OTLP receiver and retained history outlive the UI child.
 use super::terminal_capture::TerminalCapture;
-use super::terminal_view::{TelemetryCursor, write_event};
-use super::tray_app::{EventSource, TrayControl, TrayOptions};
-use super::tray_visibility::{SHOW_PROBE_KIND, Visibility};
-use super::ui_process::{ChildConsole, ChildEvent, History, Message, Supervisor};
-use super::windows_foundation::{DesktopBackend, TrayAction};
-use eyre::{Context, Result};
+use super::terminal_view::TelemetryCursor;
+use super::terminal_view::write_event;
+use super::tray_app::EventSource;
+use super::tray_app::TrayControl;
+use super::tray_app::TrayOptions;
+use super::tray_visibility::SHOW_PROBE_KIND;
+use super::tray_visibility::TrayVisibility;
+use super::ui_process::ChildConsole;
+use super::ui_process::ChildEvent;
+use super::ui_process::History;
+use super::ui_process::Message;
+use super::ui_process::Supervisor;
+use super::windows_foundation::DesktopBackend;
+use super::windows_foundation::TrayAction;
+use eyre::Context;
+use eyre::Result;
+use std::env::current_exe;
 use std::ffi::OsString;
+use std::fs::File;
 use std::fs::OpenOptions;
-use std::io::{self, BufWriter, Write};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use teamy_tracing::telemetry::otlp_http::{Receiver, ReceiverLimits};
-use teamy_tracing::telemetry::{RecordStore, TelemetryRecord};
+use std::io::BufWriter;
+use std::io::Write;
+use std::io::{self};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
+use teamy_tracing::telemetry::RecordStore;
+use teamy_tracing::telemetry::TelemetryRecord;
+use teamy_tracing::telemetry::otlp_http::Receiver;
+use teamy_tracing::telemetry::otlp_http::ReceiverLimits;
+use tokio::time::sleep;
+use tokio::time::timeout;
 
 /// Retain a typed event for a later child; oversized records are counted by History.
 /// # Errors
 /// Returns an error if event serialization fails.
 pub fn retain_event(history: &mut History, record: &TelemetryRecord) -> Result<bool> {
-    let json = owned_facet_json::to_string(record)
-        .map_err(|error| eyre::eyre!("encode UI event: {error}"))?;
+    let json =
+        facet_json::to_string(record).map_err(|error| eyre::eyre!("encode UI event: {error}"))?;
     let mut payload = Vec::with_capacity(json.len() + 1);
     payload.push(b'E');
     payload.extend_from_slice(json.as_bytes());
@@ -33,7 +53,7 @@ fn retain_text(history: &mut History, kind: u8, text: &str) {
     let _ = history.push(payload);
 }
 
-fn close_child(child: &mut Supervisor, visibility: &mut Visibility, history: &mut History) {
+fn close_child(child: &mut Supervisor, visibility: &mut TrayVisibility, history: &mut History) {
     let generation = child.generation();
     if let Err(error) = child.shutdown(Duration::from_millis(250)) {
         retain_text(history, b'L', &format!("UI cleanup: {error}"));
@@ -46,7 +66,7 @@ fn close_child(child: &mut Supervisor, visibility: &mut Visibility, history: &mu
 fn flush_remaining(
     store: &Mutex<RecordStore>,
     cursor: &mut TelemetryCursor,
-    file: &mut Option<BufWriter<std::fs::File>>,
+    file: &mut Option<BufWriter<File>>,
 ) -> Result<()> {
     let remaining = {
         let store = store
@@ -116,7 +136,7 @@ pub async fn run<B: DesktopBackend, E: EventSource>(
         .map(|path| OpenOptions::new().write(true).create_new(true).open(path))
         .transpose()?
         .map(BufWriter::new);
-    let executable = std::env::current_exe()?.with_file_name("teamy-codex-ui.exe");
+    let executable = current_exe()?.with_file_name("teamy-codex-ui.exe");
     let mut history = History::new(1000, 8 * 1024 * 1024)?;
     let store = Arc::new(Mutex::new(RecordStore::default()));
     let receiver = Receiver::bind_loopback(
@@ -130,7 +150,7 @@ pub async fn run<B: DesktopBackend, E: EventSource>(
     let mut child = Supervisor::default();
     let mut sent = 0u64;
     let mut gap = None;
-    let mut visibility = Visibility::default();
+    let mut visibility = TrayVisibility::default();
     visibility.show(Instant::now());
     let mut closing = false;
     let mut source_status = String::new();
@@ -196,13 +216,13 @@ pub async fn run<B: DesktopBackend, E: EventSource>(
             if child.is_ready() && let Err(error) = replay_available(&history, &mut child, &mut sent, &mut gap) {
                 retain_text(&mut history, b'L', &format!("UI delivery: {error}")); close_child(&mut child, &mut visibility, &mut history); sent = 0; gap = None; closing = child.is_running();
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            sleep(Duration::from_millis(50)).await;
         }
     }.await;
     let child_shutdown = child
         .shutdown(Duration::from_secs(1))
         .map_err(eyre::Report::from);
-    let receiver_shutdown = tokio::time::timeout(Duration::from_secs(15), receiver.shutdown())
+    let receiver_shutdown = timeout(Duration::from_secs(15), receiver.shutdown())
         .await
         .wrap_err("receiver shutdown timed out")
         .and_then(|result| result.map_err(eyre::Report::from));

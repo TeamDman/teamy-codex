@@ -1,7 +1,11 @@
-use teamy_codex::telemetry::{
-    CodexEvent, Correlation, Field, FieldValue, ShellKind, command_detail, correlate,
-    escape_display,
-};
+use teamy_codex::telemetry::CodexEvent;
+use teamy_codex::telemetry::Correlation;
+use teamy_codex::telemetry::Field;
+use teamy_codex::telemetry::FieldValue;
+use teamy_codex::telemetry::ShellKind;
+use teamy_codex::telemetry::command_detail;
+use teamy_codex::telemetry::correlate;
+use teamy_codex::telemetry::escape_display;
 
 fn event(
     name: &str,
@@ -117,7 +121,8 @@ fn typed_unknown_fields_survive_facet_round_trip() {
 
 #[test]
 fn result_supports_release_string_fields_without_guessing_invalid_values() {
-    use teamy_codex::telemetry::{tool_decision, tool_result};
+    use teamy_codex::telemetry::tool_decision;
+    use teamy_codex::telemetry::tool_result;
     let mut result = event("codex.tool_result", None, Some("s"), Some("c"));
     result.fields = vec![
         Field {

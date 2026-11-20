@@ -1,25 +1,13 @@
+use super::HistoryEntry;
+use super::HistoryStats;
 use super::MAX_FRAME_BYTES;
 use std::collections::VecDeque;
 use std::io;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Entry {
-    pub sequence: u64,
-    pub payload: Vec<u8>,
-}
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct HistoryStats {
-    pub accepted: u64,
-    pub evicted: u64,
-    pub rejected: u64,
-    pub records: usize,
-    pub bytes: usize,
-}
-
 /// Retention belongs to the owner; transport acknowledgements never remove entries.
 #[derive(Debug)]
 pub struct History {
-    records: VecDeque<Entry>,
+    records: VecDeque<HistoryEntry>,
     stats: HistoryStats,
     max_records: usize,
     max_bytes: usize,
@@ -60,7 +48,7 @@ impl History {
         }
         self.stats.accepted += 1;
         self.stats.bytes += payload.len();
-        self.records.push_back(Entry {
+        self.records.push_back(HistoryEntry {
             sequence: self.stats.accepted,
             payload,
         });
@@ -71,7 +59,7 @@ impl History {
     pub fn stats(&self) -> HistoryStats {
         self.stats
     }
-    pub fn iter(&self) -> impl Iterator<Item = &Entry> {
+    pub fn iter(&self) -> impl Iterator<Item = &HistoryEntry> {
         self.records.iter()
     }
 }

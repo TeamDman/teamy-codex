@@ -1,27 +1,46 @@
+use super::DeliveryPhase;
+use super::JOB_EVENT;
+use super::JobId;
+use super::JobPhase;
+use super::JobPrompt;
+use super::JobReply;
+use super::JobResult;
+use super::JobStatus;
+use super::SubmitDotJobRequest;
+use super::WebhookDelivery;
+use super::claim_id::ClaimId;
 use super::job_record::JobRecord;
+use super::json_response;
 use super::mcp;
 use super::subscription_store::SubscriptionStore;
-use super::{
-    DeliveryPhase, JOB_EVENT, JobId, JobPhase, JobResult, JobStatus, MAX_JOB_TEXT_BYTES,
-    WebhookDelivery,
-};
-use axum::Json;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
+use axum::extract::Path;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
+use axum::http::header;
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::get;
+use axum::routing::post;
 use chrono::Utc;
-use eyre::{Result, bail};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use eyre::Result;
+use eyre::bail;
+use sha2::Digest;
+use sha2::Sha256;
 use std::collections::HashMap;
-use std::fmt::{self, Debug, Formatter};
+use std::fmt::Debug;
+use std::fmt::Formatter;
+use std::fmt::{self};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex as AsyncMutex;
-use uuid::Uuid;
+use tokio::time::timeout;
 
 const MAX_JOBS: usize = 32;
 
@@ -104,32 +123,18 @@ impl DotJobServer {
     }
 
     fn jobs(&self) -> MutexGuard<'_, HashMap<JobId, JobRecord>> {
-        self.jobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[expect(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        reason = "The job trigger and webhook are JSON at the HTTP boundary"
-    )]
     async fn submit(
         State(server): State<Self>,
         headers: HeaderMap,
-        body: axum::body::Bytes,
+        body: Bytes,
     ) -> impl IntoResponse {
         if !Self::authorized(&headers, &server.caller_key) {
             return StatusCode::UNAUTHORIZED.into_response();
         }
-        let Ok(request) = serde_json::from_slice::<Value>(&body) else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        let Some(prompt) = request
-            .get("prompt")
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty() && text.len() <= MAX_JOB_TEXT_BYTES)
-        else {
+        let Ok(SubmitDotJobRequest { prompt }) = facet_json::from_slice(&body) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
         let subscription_id = {
@@ -140,7 +145,7 @@ impl DotJobServer {
             subscription.id.clone()
         };
         let id = JobId::new();
-        let record = JobRecord::new(id, prompt.to_owned());
+        let record = JobRecord::new(id, prompt);
         let status = record.status;
         {
             let mut jobs = server.jobs();
@@ -150,13 +155,13 @@ impl DotJobServer {
             let _inserted = jobs.insert(id, record);
         }
         let event_id = format!("evt_{id}");
-        let event = json!({
-            "eventId": event_id,
-            "name": JOB_EVENT,
-            "timestamp": Utc::now().to_rfc3339(),
-            "data": {"job_id": id},
-            "cursor": null
-        });
+        let event = mcp::JobEvent {
+            event_id: event_id.clone(),
+            name: JOB_EVENT,
+            timestamp: Utc::now().to_rfc3339(),
+            data: mcp::JobReference { job_id: id },
+            cursor: None,
+        };
         tokio::spawn(async move {
             let subscription = {
                 let subscriptions = server.subscriptions.lock().await;
@@ -167,13 +172,13 @@ impl DotJobServer {
                         (current.clone(), expires, subscriptions.removal_signal())
                     })
             };
-            let delivered = match (subscription, serde_json::to_vec(&event)) {
+            let delivered = match (subscription, facet_json::to_vec(&event)) {
                 (Some((sub, expires, mut removed)), Ok(bytes)) => {
                     let remaining = (expires - Utc::now()).to_std().unwrap_or_default();
                     tokio::select! {
                         biased;
                         _ = removed.changed() => false,
-                        result = tokio::time::timeout(remaining, server.webhook.deliver(&sub, &event_id, &bytes)) => {
+                        result = timeout(remaining, server.webhook.deliver(&sub, &event_id, &bytes)) => {
                             result.is_ok_and(|sent| sent.is_ok())
                         }
                     }
@@ -190,7 +195,7 @@ impl DotJobServer {
                 tracing::info!(job_id = %id, delivered, elapsed_ms = job.elapsed_ms(), "Dot webhook delivery finished");
             }
         });
-        (StatusCode::CREATED, Json(status)).into_response()
+        json_response(StatusCode::CREATED, &status)
     }
 
     #[expect(
@@ -211,7 +216,7 @@ impl DotJobServer {
         };
         server.job_status(id).map_or_else(
             || StatusCode::NOT_FOUND.into_response(),
-            |status| Json(status).into_response(),
+            |status| json_response(StatusCode::OK, &status),
         )
     }
 
@@ -240,11 +245,13 @@ impl DotJobServer {
             return StatusCode::NOT_FOUND.into_response();
         };
         match &job.reply {
-            Some(reply) => Json(JobResult {
-                id,
-                reply: reply.clone(),
-            })
-            .into_response(),
+            Some(reply) => json_response(
+                StatusCode::OK,
+                &JobResult {
+                    id,
+                    reply: reply.clone(),
+                },
+            ),
             None => StatusCode::CONFLICT.into_response(),
         }
     }
@@ -257,7 +264,7 @@ impl DotJobServer {
             .collect()
     }
 
-    pub(super) fn claim(&self, id: JobId) -> Result<(Uuid, String), &'static str> {
+    pub(super) fn claim(&self, id: JobId) -> Result<(ClaimId, JobPrompt), &'static str> {
         let mut jobs = self.jobs();
         let job = jobs.get_mut(&id).ok_or("Unknown job")?;
         if job.status.phase != JobPhase::Queued {
@@ -265,18 +272,21 @@ impl DotJobServer {
         }
 
         let elapsed_ms = job.elapsed_ms();
-        let claim = Uuid::new_v4();
+        let claim = ClaimId::new();
+        let prompt = job.prompt.take().ok_or("Job has no prompt")?;
         job.claim = Some(claim);
         job.status.phase = JobPhase::Claimed;
         job.status.claim_elapsed_ms = Some(elapsed_ms);
         tracing::info!(job_id = %id, elapsed_ms, "Dot job claimed");
-        Ok((claim, std::mem::take(&mut job.prompt)))
+        Ok((claim, prompt))
     }
 
-    pub(super) fn complete(&self, id: JobId, claim: Uuid, reply: &str) -> Result<(), &'static str> {
-        if reply.len() > MAX_JOB_TEXT_BYTES {
-            return Err("Reply exceeds the job size limit");
-        }
+    pub(super) fn complete(
+        &self,
+        id: JobId,
+        claim: ClaimId,
+        reply: JobReply,
+    ) -> Result<(), &'static str> {
         let mut jobs = self.jobs();
         let job = jobs.get_mut(&id).ok_or("Unknown job")?;
         if job.status.phase != JobPhase::Claimed || job.claim != Some(claim) {
@@ -284,7 +294,7 @@ impl DotJobServer {
         }
 
         let elapsed_ms = job.elapsed_ms();
-        job.reply = Some(reply.to_owned());
+        job.reply = Some(reply);
         job.claim = None;
         job.status.phase = JobPhase::Completed;
         job.status.completion_elapsed_ms = Some(elapsed_ms);

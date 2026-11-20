@@ -68,6 +68,10 @@ selected non-text content rather than silently omitting them. The optional
 importer targets an observed, undocumented response shape, so a format change
 may require an explicit parser update.
 
+The optional `dot-jobs` feature provides a dedicated MCP Events connector
+and a Rust client for submitting jobs and retrieving replies.
+See [Dot jobs](docs/dot-jobs.md) for the CLI commands and smoke test setup.
+
 ### Auditable active-task inventory
 
 `thread inventory` is a bounded, read-only command-and-control view of task

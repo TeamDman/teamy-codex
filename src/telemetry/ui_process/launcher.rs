@@ -1,48 +1,37 @@
+mod launched_ui_child;
+#[cfg(not(windows))]
+mod portable_ui_child_bootstrap;
+#[cfg(not(windows))]
+mod portable_ui_child_process;
+mod ui_child_console;
+#[cfg(windows)]
+mod windows_launcher;
+
+pub(super) use launched_ui_child::LaunchedUiChild;
+#[cfg(not(windows))]
+pub(super) use portable_ui_child_bootstrap::PortableUiChildBootstrap as UiChildBootstrap;
+#[cfg(not(windows))]
+pub(super) use portable_ui_child_process::PortableUiChildProcess as UiChildProcess;
+#[cfg(not(windows))]
 use std::ffi::OsString;
-use std::io::Read;
-use std::io::Write;
-use std::io::{self};
+#[cfg(not(windows))]
+use std::io;
+#[cfg(not(windows))]
 use std::path::Path;
-use std::process::ExitStatus;
-
-/// Only the explicit UI mode creates a console; fixtures run without one.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ChildConsole {
-    Hidden,
-    NewConsole,
-}
-
-pub(super) struct Spawned {
-    pub process: Process,
-    pub input: Box<dyn Write + Send>,
-    pub output: Box<dyn Read + Send>,
-    pub bootstrap: Option<Bootstrap>,
-}
-
-#[cfg(not(windows))]
-#[derive(Debug)]
-pub(super) struct Bootstrap;
-
-#[cfg(not(windows))]
-#[derive(Debug)]
-pub(super) struct Process(std::process::Child);
-
-#[cfg(not(windows))]
-impl Process {
-    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.0.try_wait()
-    }
-    pub fn kill(&mut self) -> io::Result<()> {
-        self.0.kill()
-    }
-}
+pub use ui_child_console::UiChildConsole;
+#[cfg(windows)]
+pub(super) use windows_launcher::UiChildBootstrap;
+#[cfg(windows)]
+pub(super) use windows_launcher::UiChildProcess;
+#[cfg(windows)]
+pub(super) use windows_launcher::spawn;
 
 #[cfg(not(windows))]
 pub(super) fn spawn(
     program: &Path,
     args: &[OsString],
-    _console: ChildConsole,
-) -> io::Result<Spawned> {
+    _console: UiChildConsole,
+) -> io::Result<LaunchedUiChild> {
     use std::process::Command;
     use std::process::Stdio;
     let mut child = Command::new(program)
@@ -56,19 +45,10 @@ pub(super) fn spawn(
         let _ = child.wait();
         return Err(io::Error::other("missing child pipe"));
     };
-    Ok(Spawned {
-        process: Process(child),
+    Ok(LaunchedUiChild {
+        process: PortableUiChildProcess(child),
         input: Box::new(input),
         output: Box::new(output),
         bootstrap: None,
     })
 }
-
-#[cfg(windows)]
-mod windows_launcher;
-#[cfg(windows)]
-pub(super) use windows_launcher::Bootstrap;
-#[cfg(windows)]
-pub(super) use windows_launcher::Process;
-#[cfg(windows)]
-pub(super) use windows_launcher::spawn;

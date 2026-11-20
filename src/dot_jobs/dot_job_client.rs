@@ -1,10 +1,14 @@
-use super::{JobId, JobResult, JobStatus, MAX_JOB_TEXT_BYTES};
-use eyre::{bail, eyre};
-use reqwest::header::{AUTHORIZATION, HeaderValue};
+use eyre::bail;
+use eyre::eyre;
+use facet::Facet;
+use reqwest::Client;
+use reqwest::RequestBuilder;
+use reqwest::Url;
+use reqwest::header::AUTHORIZATION;
+use reqwest::header::CONTENT_TYPE;
+use reqwest::header::HeaderValue;
 use reqwest::redirect::Policy;
 use reqwest::retry;
-use reqwest::{Client, RequestBuilder, Url};
-use serde::de::DeserializeOwned;
 use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -77,54 +81,30 @@ impl DotJobClient {
         })
     }
 
-    /// Submit a job and return its initial status.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for invalid prompt text or if the service cannot be
-    /// reached, rejects the request, or returns an invalid response.
-    pub async fn submit(&self, prompt: &str) -> eyre::Result<JobStatus> {
-        #[derive(serde::Serialize)]
-        struct SubmitBody<'a> {
-            prompt: &'a str,
-        }
-
-        if prompt.trim().is_empty() || prompt.len() > MAX_JOB_TEXT_BYTES {
-            bail!("Dot job prompt must contain text and be at most {MAX_JOB_TEXT_BYTES} bytes");
-        }
-        let url = self.job_url(&[])?;
-        self.send(self.http.post(url).json(&SubmitBody { prompt }))
-            .await
+    pub(super) async fn get<T: Facet<'static>>(&self, tail: &[&str]) -> eyre::Result<T> {
+        let url = self.job_url(tail)?;
+        self.send(self.http.get(url)).await
     }
 
-    /// Get the current status of a job.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the service cannot be reached, rejects the request,
-    /// or returns an invalid response.
-    pub async fn status(&self, id: JobId) -> eyre::Result<JobStatus> {
-        let url = self.job_url(&[&id.to_string()])?;
-        let status: JobStatus = self.send(self.http.get(url)).await?;
-        if status.id != id {
-            bail!("Dot jobs status returned a different job ID");
-        }
-        Ok(status)
-    }
-
-    /// Get a completed job's reply.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the job has no result, the service cannot be
-    /// reached, the request is rejected, or the response is invalid.
-    pub async fn result(&self, id: JobId) -> eyre::Result<JobResult> {
-        let url = self.job_url(&[&id.to_string(), "result"])?;
-        let result: JobResult = self.send(self.http.get(url)).await?;
-        if result.id != id {
-            bail!("Dot jobs result returned a different job ID");
-        }
-        Ok(result)
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "Serialization diagnostics must omit the private request body"
+    )]
+    pub(super) async fn post<S: Facet<'static>, T: Facet<'static>>(
+        &self,
+        tail: &[&str],
+        value: &S,
+    ) -> eyre::Result<T> {
+        let url = self.job_url(tail)?;
+        let body = facet_json::to_string(value)
+            .map_err(|_| eyre!("could not encode the Dot jobs request"))?;
+        self.send(
+            self.http
+                .post(url)
+                .header(CONTENT_TYPE, "application/json")
+                .body(body),
+        )
+        .await
     }
 
     fn job_url(&self, tail: &[&str]) -> eyre::Result<Url> {
@@ -138,14 +118,10 @@ impl DotJobClient {
     }
 
     #[expect(
-        clippy::disallowed_methods,
-        reason = "Deserialize bounded responses from the Dot jobs Serde wire API"
-    )]
-    #[expect(
         clippy::map_err_ignore,
         reason = "Transport and JSON errors can carry URLs or reply data"
     )]
-    async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> eyre::Result<T> {
+    async fn send<T: Facet<'static>>(&self, request: RequestBuilder) -> eyre::Result<T> {
         let mut response = request
             .header(AUTHORIZATION, self.bearer.clone())
             .send()
@@ -169,6 +145,6 @@ impl DotJobClient {
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&body).map_err(|_| eyre!("Dot jobs returned invalid JSON"))
+        facet_json::from_slice(&body).map_err(|_| eyre!("Dot jobs returned invalid JSON"))
     }
 }

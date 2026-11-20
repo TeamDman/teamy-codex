@@ -1,39 +1,61 @@
 //! Terminal-first OTLP overview. Incoming records are not re-emitted as tracing events.
+mod always_visible_terminal;
+mod telemetry_cursor;
+mod telemetry_detail_cache;
+mod telemetry_tool_call_link;
+mod terminal_control;
+mod terminal_state;
+
+use crate::telemetry::ShellKind;
+use crate::telemetry::ToolCallCorrelation;
+use crate::telemetry::command_detail;
+use crate::telemetry::escape_display;
+use crate::telemetry::from_telemetry_record;
 use crate::telemetry::terminal_capture::TerminalCapture;
 use crate::telemetry::terminal_foundation::InlineTerminal;
 pub use crate::telemetry::terminal_foundation::print_above;
-use crate::telemetry::terminal_navigation::{Navigation, Screen};
-use crate::telemetry::{
-    Correlation, ShellKind, command_detail, escape_display, from_telemetry_record,
-};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use eyre::{Context, ContextCompat, Result, bail};
+use crate::telemetry::terminal_navigation::Navigation;
+use crate::telemetry::terminal_navigation::Screen;
+use always_visible_terminal::AlwaysVisibleTerminal;
+use crossterm::event::Event;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEventKind;
+use crossterm::event::KeyModifiers;
+use crossterm::event::{self};
+use eyre::Context;
+use eyre::ContextCompat;
+use eyre::Result;
+use eyre::bail;
 use ratatui::widgets::Paragraph;
 use std::fmt::Write as _;
-use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, IsTerminal, Write};
-use std::sync::{Arc, Mutex};
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::io::BufWriter;
+use std::io::IsTerminal;
+use std::io::Write;
+use std::io::stderr;
+use std::io::stdin;
+use std::mem::take;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
-use teamy_cancellation::CancellationToken;
-use teamy_tracing::telemetry::otlp_http::{Receiver, ReceiverLimits};
-use teamy_tracing::telemetry::{RecordStore, StoreStats, TelemetryRecord, TelemetryValue};
+use teamy_cancellation::CancellationScope;
+use teamy_tracing::telemetry::RecordStore;
+use teamy_tracing::telemetry::StoreStats;
+use teamy_tracing::telemetry::TelemetryRecord;
+use teamy_tracing::telemetry::TelemetryValue;
+use teamy_tracing::telemetry::otlp_http::Receiver;
+use teamy_tracing::telemetry::otlp_http::ReceiverLimits;
+pub use telemetry_cursor::TelemetryCursor;
+pub use telemetry_detail_cache::TelemetryDetailCache;
+pub use telemetry_detail_cache::TelemetryDetailCache as DetailCache;
+pub use telemetry_tool_call_link::TelemetryToolCallLink;
+pub use telemetry_tool_call_link::TelemetryToolCallLink as ToolLink;
+pub use terminal_control::TerminalControl;
+pub use terminal_state::TerminalState;
+use tokio::time::timeout;
 use unicode_width::UnicodeWidthChar;
-
-#[derive(Debug, Default)]
-pub struct TelemetryCursor {
-    next: u64,
-    pub missed: u64,
-    pub decisions: u64,
-    pub results: u64,
-}
-
-/// The optional host controls visibility and may request a clean exit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TerminalState {
-    Visible,
-    Hidden,
-    Exit,
-}
 
 /// Preserve bounded process logs while the owned console is hidden.
 #[must_use]
@@ -42,39 +64,6 @@ pub fn process_log_batch_limit(state: TerminalState) -> usize {
         16
     } else {
         0
-    }
-}
-
-pub trait TerminalControl {
-    /// # Errors
-    /// Returns an error if the host cannot deliver or apply its control events.
-    fn poll(&mut self) -> Result<TerminalState>;
-}
-
-struct AlwaysVisible;
-impl TerminalControl for AlwaysVisible {
-    fn poll(&mut self) -> Result<TerminalState> {
-        Ok(TerminalState::Visible)
-    }
-}
-
-impl TelemetryCursor {
-    /// Read only records not already processed, accounting for evicted records.
-    pub fn take(&mut self, store: &RecordStore) -> Vec<TelemetryRecord> {
-        let stats = store.stats();
-        let first = stats.accepted.saturating_sub(stats.records as u64);
-        self.missed = self.missed.saturating_add(first.saturating_sub(self.next));
-        let offset = usize::try_from(self.next.saturating_sub(first)).unwrap_or(usize::MAX);
-        let records: Vec<_> = store.iter().skip(offset).cloned().collect();
-        self.next = stats.accepted;
-        for record in &records {
-            match event_name(record) {
-                "codex.tool_decision" => self.decisions = self.decisions.saturating_add(1),
-                "codex.tool_result" => self.results = self.results.saturating_add(1),
-                _ => {}
-            }
-        }
-        records
     }
 }
 
@@ -145,7 +134,7 @@ pub fn event_summary(record: &TelemetryRecord) -> String {
 /// # Errors
 /// Returns an error if serialization or writing fails.
 pub fn write_event(mut writer: impl Write, record: &TelemetryRecord) -> Result<()> {
-    let json = owned_facet_json::to_string(record)
+    let json = facet_json::to_string(record)
         .map_err(|error| eyre::eyre!("serialize telemetry record: {error}"))?;
     writeln!(writer, "{json}").wrap_err("write telemetry event")?;
     Ok(())
@@ -155,13 +144,6 @@ fn single_line(input: &str) -> String {
     escape_display(input)
         .replace('\n', " ⏎ ")
         .replace('\t', " ")
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ToolLink {
-    pub correlation: Correlation,
-    /// Stable sequence in the current store; absent for ambiguous/unmatched events.
-    pub related: Option<u64>,
 }
 
 fn attribute_text<'a>(record: &'a TelemetryRecord, key: &str) -> Option<&'a str> {
@@ -184,7 +166,7 @@ fn source(record: &TelemetryRecord) -> Option<&str> {
 
 /// Relate only uniquely matching retained decisions/results; never infer missing IDs.
 #[must_use]
-pub fn tool_link(store: &RecordStore, selected: usize) -> Option<ToolLink> {
+pub fn tool_link(store: &RecordStore, selected: usize) -> Option<TelemetryToolCallLink> {
     let selected_record = store.iter().nth(selected)?;
     let selected_name = event_name(selected_record);
     if !matches!(selected_name, "codex.tool_decision" | "codex.tool_result") {
@@ -194,8 +176,8 @@ pub fn tool_link(store: &RecordStore, selected: usize) -> Option<ToolLink> {
         attribute_text(selected_record, "conversation.id"),
         attribute_text(selected_record, "call_id"),
     ) else {
-        return Some(ToolLink {
-            correlation: Correlation::MissingIdentity,
+        return Some(TelemetryToolCallLink {
+            correlation: ToolCallCorrelation::MissingIdentity,
             related: None,
         });
     };
@@ -225,33 +207,25 @@ pub fn tool_link(store: &RecordStore, selected: usize) -> Option<ToolLink> {
         }
     }
     let correlation = if decisions > 1 || results > 1 {
-        Correlation::Ambiguous
+        ToolCallCorrelation::Ambiguous
     } else if decisions == 1 && results == 1 {
         if selected_source.is_some() {
-            Correlation::Exact
+            ToolCallCorrelation::Exact
         } else {
-            Correlation::SourceUnknown
+            ToolCallCorrelation::SourceUnknown
         }
     } else {
-        Correlation::Unmatched
+        ToolCallCorrelation::Unmatched
     };
-    Some(ToolLink {
+    Some(TelemetryToolCallLink {
         correlation,
-        related: matches!(correlation, Correlation::Exact | Correlation::SourceUnknown)
-            .then_some(related)
-            .flatten(),
+        related: matches!(
+            correlation,
+            ToolCallCorrelation::Exact | ToolCallCorrelation::SourceUnknown
+        )
+        .then_some(related)
+        .flatten(),
     })
-}
-
-/// Cached rows and identity fingerprint; unrelated incoming events do not rebuild text.
-#[derive(Debug)]
-pub struct DetailCache {
-    pub id: u64,
-    pub width: u16,
-    pub version: u64,
-    pub records: usize,
-    pub link: Option<ToolLink>,
-    pub rows: Vec<String>,
 }
 
 /// Compute changed detail input while the caller has access to the store.
@@ -260,8 +234,12 @@ pub fn detail_update(
     store: &RecordStore,
     id: u64,
     width: u16,
-    cache: Option<&mut DetailCache>,
-) -> Option<(TelemetryRecord, Option<TelemetryRecord>, Option<ToolLink>)> {
+    cache: Option<&mut TelemetryDetailCache>,
+) -> Option<(
+    TelemetryRecord,
+    Option<TelemetryRecord>,
+    Option<TelemetryToolCallLink>,
+)> {
     let stats = store.stats();
     let first = stats
         .accepted
@@ -306,17 +284,19 @@ pub fn detail_cache(
     stats: StoreStats,
     selected: &TelemetryRecord,
     related: Option<&TelemetryRecord>,
-    link: Option<ToolLink>,
-) -> DetailCache {
+    link: Option<TelemetryToolCallLink>,
+) -> TelemetryDetailCache {
     let mut text = String::new();
     if let Some(link) = link {
         let label = match link.correlation {
-            Correlation::Exact => "matched by source, session and call ID",
-            Correlation::SourceUnknown => "matched by session and call ID; producer source unknown",
-            Correlation::MissingIdentity => "unmatched: missing session or call ID",
-            Correlation::Ambiguous => "ambiguous: duplicate decisions or results",
-            Correlation::Unmatched => "unmatched in retained history",
-            Correlation::OtherEvent => "not a tool event",
+            ToolCallCorrelation::Exact => "matched by source, session and call ID",
+            ToolCallCorrelation::SourceUnknown => {
+                "matched by session and call ID; producer source unknown"
+            }
+            ToolCallCorrelation::MissingIdentity => "unmatched: missing session or call ID",
+            ToolCallCorrelation::Ambiguous => "ambiguous: duplicate decisions or results",
+            ToolCallCorrelation::Unmatched => "unmatched in retained history",
+            ToolCallCorrelation::OtherEvent => "not a tool event",
         };
         let _ = writeln!(text, "Correlation: {label}\n");
     }
@@ -326,7 +306,7 @@ pub fn detail_cache(
         let _ = write!(text, "\n\nRelated {}:\n", single_line(event_name(record)));
         text.push_str(&detail_text(record));
     }
-    DetailCache {
+    TelemetryDetailCache {
         id,
         width,
         version: stats.accepted,
@@ -386,13 +366,13 @@ pub fn detail_rows(text: &str, width: u16) -> Vec<String> {
     let mut used = 0usize;
     for ch in text.chars() {
         if ch == '\n' {
-            rows.push(std::mem::take(&mut line));
+            rows.push(take(&mut line));
             used = 0;
             continue;
         }
         let cells = ch.width().unwrap_or(0);
         if used > 0 && used.saturating_add(cells) > width {
-            rows.push(std::mem::take(&mut line));
+            rows.push(take(&mut line));
             used = 0;
         }
         line.push(ch);
@@ -409,9 +389,9 @@ pub fn detail_rows(text: &str, width: u16) -> Vec<String> {
 pub async fn run(
     port: u16,
     events_file: Option<&str>,
-    cancellation: CancellationToken,
+    cancellation: CancellationScope,
 ) -> Result<()> {
-    run_controlled(port, events_file, cancellation, &mut AlwaysVisible).await
+    run_controlled(port, events_file, cancellation, &mut AlwaysVisibleTerminal).await
 }
 
 /// Run the receiver while an optional host controls its owned terminal.
@@ -420,10 +400,10 @@ pub async fn run(
 pub async fn run_controlled(
     port: u16,
     events_file: Option<&str>,
-    cancellation: CancellationToken,
+    cancellation: CancellationScope,
     control: &mut dyn TerminalControl,
 ) -> Result<()> {
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+    if !stdin().is_terminal() || !stderr().is_terminal() {
         bail!("telemetry requires interactive stdin and stderr");
     }
     let mut file = events_file
@@ -437,7 +417,7 @@ pub async fn run_controlled(
         .wrap_err("bind OTLP receiver")?;
     let address = receiver.address();
     let result = run_terminal(address, &store, file.as_mut(), &cancellation, control);
-    let shutdown = tokio::time::timeout(Duration::from_secs(15), receiver.shutdown())
+    let shutdown = timeout(Duration::from_secs(15), receiver.shutdown())
         .await
         .wrap_err("OTLP receiver shutdown timed out")
         .and_then(|result| result.wrap_err("stop OTLP receiver"));
@@ -449,7 +429,7 @@ pub async fn run_controlled(
             .map_err(|_poisoned| eyre::eyre!("telemetry store poisoned"))?;
         (cursor.take(&store), store.stats())
     };
-    let mut stderr = std::io::stderr().lock();
+    let mut stderr = stderr().lock();
     for record in &remaining {
         if let Some(file) = file.as_mut() {
             write_event(file, record)?;
@@ -468,19 +448,19 @@ pub async fn run_controlled(
 }
 
 fn run_terminal(
-    address: std::net::SocketAddr,
+    address: SocketAddr,
     store: &Arc<Mutex<RecordStore>>,
     mut file: Option<&mut BufWriter<File>>,
-    cancellation: &CancellationToken,
+    cancellation: &CancellationScope,
     control: &mut dyn TerminalControl,
 ) -> Result<TelemetryCursor> {
-    let mut guard = InlineTerminal::open(BufWriter::new(std::io::stderr()), 12)
-        .wrap_err("open inline terminal")?;
+    let mut guard =
+        InlineTerminal::open(BufWriter::new(stderr()), 12).wrap_err("open inline terminal")?;
     let terminal = guard.terminal_mut().context("inline terminal is closed")?;
     let capture = TerminalCapture::current().context("terminal log capture not installed")?;
     let mut cursor = TelemetryCursor::default();
     let mut navigation = Navigation::default();
-    let mut details_cache: Option<DetailCache> = None;
+    let mut details_cache: Option<TelemetryDetailCache> = None;
     loop {
         let visibility = control.poll()?;
         if visibility == TerminalState::Exit {
@@ -568,7 +548,7 @@ fn run_terminal(
 fn view_text(
     navigation: &Navigation,
     stats: StoreStats,
-    cache: Option<&DetailCache>,
+    cache: Option<&TelemetryDetailCache>,
     overview: &str,
     summary: Option<&str>,
     height: u16,
@@ -637,7 +617,7 @@ fn handle_key(navigation: &mut Navigation, stats: StoreStats, key: event::KeyEve
 }
 
 fn overview(
-    address: std::net::SocketAddr,
+    address: SocketAddr,
     stats: StoreStats,
     cursor: &TelemetryCursor,
     dropped_logs: u64,

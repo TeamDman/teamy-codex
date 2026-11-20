@@ -1,9 +1,13 @@
-use crate::cli::{global_args::GlobalArgs, output::CliOutput};
+use crate::cli::global_args::GlobalArgs;
+use crate::cli::output::CliOutput;
 use crate::codex_state::resolve_codex_home;
-use crate::usage::{UsageGroup, UsageQuery, snapshots::query_snapshots};
+use crate::usage::UsageGroup;
+use crate::usage::UsageQuery;
+use crate::usage::snapshots::query_snapshots;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
+use std::time::Duration;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct UsageSnapshotsArgs {
@@ -38,7 +42,7 @@ impl UsageSnapshotsArgs {
         let report = query_snapshots(&resolve_codex_home(global.codex_home.as_deref())?, &query)?;
         // Snapshot query and formatting: setup plus 10 ms per returned row.
         let threshold = Some(
-            std::time::Duration::from_secs(2).saturating_add(std::time::Duration::from_millis(
+            Duration::from_secs(2).saturating_add(Duration::from_millis(
                 u64::try_from(report.snapshots.len())
                     .unwrap_or(u64::MAX)
                     .saturating_mul(10),

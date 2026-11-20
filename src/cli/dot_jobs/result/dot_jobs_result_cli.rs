@@ -1,6 +1,8 @@
 use super::super::dot_jobs_cli::REQUEST_BUDGET;
 use crate::cli::output::CliOutput;
 use crate::dot_jobs::DotJobClient;
+use crate::dot_jobs::DotJobResultRequest;
+use crate::dot_jobs::JobId;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
@@ -10,7 +12,7 @@ use figue as args;
 pub struct DotJobsResultArgs {
     /// Job ID returned by dot-jobs submit.
     #[facet(args::positional)]
-    pub job_id: String,
+    pub job_id: JobId,
 }
 
 impl DotJobsResultArgs {
@@ -19,7 +21,9 @@ impl DotJobsResultArgs {
         client: &DotJobClient,
     ) -> eyre::Result<CliOutput> {
         Ok(CliOutput::facet(
-            client.result(self.job_id.parse()?).await?,
+            DotJobResultRequest { id: self.job_id }
+                .execute(client)
+                .await?,
             REQUEST_BUDGET,
         ))
     }

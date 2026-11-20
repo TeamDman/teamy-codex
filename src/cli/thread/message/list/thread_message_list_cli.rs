@@ -5,7 +5,7 @@ use crate::codex_state::resolve_codex_home;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
-use teamy_cancellation::CancellationToken;
+use std::time::Duration;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct ThreadMessageListArgs {
@@ -23,19 +23,10 @@ impl ThreadMessageListArgs {
     /// # Errors
     ///
     /// Returns an error when the thread database or rollout file cannot be read.
-    #[expect(
-        clippy::unused_async,
-        reason = "command invoke methods share the async CLI dispatch shape"
-    )]
-    pub async fn invoke(
-        self,
-        global_args: &GlobalArgs,
-        cancellation_token: CancellationToken,
-    ) -> eyre::Result<CliOutput> {
-        cancellation_token.bail_if_cancelled()?;
+    pub fn invoke(self, global_args: &GlobalArgs) -> eyre::Result<CliOutput> {
         // Query/rollout read and rendering: setup plus 10 ms per requested row.
         let threshold = Some(
-            std::time::Duration::from_secs(2).saturating_add(std::time::Duration::from_millis(
+            Duration::from_secs(2).saturating_add(Duration::from_millis(
                 u64::try_from(self.limit.unwrap_or(50))
                     .unwrap_or(u64::MAX)
                     .saturating_mul(10),

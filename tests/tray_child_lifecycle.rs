@@ -1,13 +1,21 @@
 #![cfg(all(windows, feature = "ui-process-fixtures"))]
-use std::{
-    ffi::OsString,
-    path::Path,
-    thread,
-    time::{Duration, Instant},
-};
-use teamy_codex::telemetry::tray_owner::{replay_available, retain_event};
-use teamy_codex::telemetry::ui_process::{ChildConsole, ChildEvent, History, Message, Supervisor};
-use teamy_tracing::telemetry::{Attribute, TelemetryRecord, TelemetryValue};
+use std::ffi::OsString;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::str;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+use teamy_codex::telemetry::tray_owner::replay_available;
+use teamy_codex::telemetry::tray_owner::retain_event;
+use teamy_codex::telemetry::ui_process::ChildConsole;
+use teamy_codex::telemetry::ui_process::ChildEvent;
+use teamy_codex::telemetry::ui_process::History;
+use teamy_codex::telemetry::ui_process::Message;
+use teamy_codex::telemetry::ui_process::Supervisor;
+use teamy_tracing::telemetry::Attribute;
+use teamy_tracing::telemetry::TelemetryRecord;
+use teamy_tracing::telemetry::TelemetryValue;
 
 fn spawn(supervisor: &mut Supervisor, mode: &str) -> u64 {
     supervisor
@@ -77,7 +85,7 @@ fn owner_retains_events_while_child_is_closed_and_replays_after_reopen() {
     let payload = &history.iter().next().unwrap().payload;
     assert_eq!(payload[0], b'E');
     let decoded: TelemetryRecord =
-        owned_facet_json::from_str(std::str::from_utf8(&payload[1..]).unwrap()).unwrap();
+        facet_json::from_str(str::from_utf8(&payload[1..]).unwrap()).unwrap();
     assert_eq!(decoded, event("before close"));
     child.shutdown(Duration::from_secs(2)).unwrap();
 }
@@ -138,7 +146,7 @@ fn slow_child_is_stopped_by_owner_deadline_before_replacement() {
             .shutdown(Duration::from_millis(10))
             .unwrap_err()
             .kind(),
-        std::io::ErrorKind::TimedOut
+        ErrorKind::TimedOut
     );
     if child.is_running() {
         child.shutdown(Duration::from_secs(2)).unwrap();

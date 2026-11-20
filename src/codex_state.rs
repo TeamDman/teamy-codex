@@ -1,58 +1,26 @@
+mod codex_rollout_event;
+mod codex_rollout_event_payload;
+mod codex_state_thread_summary;
+mod thread_message;
+
 use crate::cli::thread::list::ThreadListArgs;
 use crate::cli::thread::message::list::ThreadMessageListArgs;
+use codex_rollout_event::CodexRolloutEvent;
+use codex_rollout_event_payload::CodexRolloutEventPayload;
+pub use codex_state_thread_summary::CodexStateThreadSummary;
+pub use codex_state_thread_summary::CodexStateThreadSummary as ThreadSummary;
 use eyre::Context;
 use eyre::ContextCompat;
 use eyre::bail;
-use facet::Facet;
 use facet_json::RawJson;
 use rusqlite::Connection;
 use rusqlite::params;
 use std::fs::File;
 use std::io::BufRead;
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
-
-#[derive(Facet, Debug)]
-pub struct ThreadSummary {
-    pub id: String,
-    pub title: String,
-    pub cwd: String,
-    pub created_at_ms: Option<i64>,
-    pub updated_at_ms: Option<i64>,
-    pub recency_at_ms: i64,
-    pub archived: bool,
-    pub tokens_used: i64,
-    pub source: String,
-    pub thread_source: Option<String>,
-    pub model: Option<String>,
-    pub reasoning_effort: Option<String>,
-    pub rollout_path: String,
-}
-
-#[derive(Facet, Debug)]
-pub struct ThreadMessage {
-    pub index: usize,
-    pub timestamp: Option<String>,
-    pub role: String,
-    pub phase: Option<String>,
-    pub text: String,
-}
-
-#[derive(Facet, Debug)]
-struct RolloutEvent<'a> {
-    #[facet(rename = "type")]
-    kind: Option<RawJson<'a>>,
-    timestamp: Option<RawJson<'a>>,
-    payload: Option<RawJson<'a>>,
-}
-
-#[derive(Facet, Debug)]
-struct RolloutPayload<'a> {
-    #[facet(rename = "type")]
-    kind: Option<RawJson<'a>>,
-    message: Option<RawJson<'a>>,
-    phase: Option<RawJson<'a>>,
-}
+use std::path::Path;
+use std::path::PathBuf;
+pub use thread_message::ThreadMessage;
 
 pub fn resolve_codex_home(raw: Option<&str>) -> eyre::Result<PathBuf> {
     raw.map_or_else(default_codex_home, |path| Ok(PathBuf::from(path)))
@@ -64,7 +32,10 @@ fn default_codex_home() -> eyre::Result<PathBuf> {
         .join(".codex"))
 }
 
-pub fn list_threads(codex_home: &Path, args: &ThreadListArgs) -> eyre::Result<Vec<ThreadSummary>> {
+pub fn list_threads(
+    codex_home: &Path,
+    args: &ThreadListArgs,
+) -> eyre::Result<Vec<CodexStateThreadSummary>> {
     let limit = args.limit.unwrap_or(50);
     if limit == 0 {
         bail!("--limit must be greater than zero");
@@ -90,7 +61,7 @@ pub fn list_threads(codex_home: &Path, args: &ThreadListArgs) -> eyre::Result<Ve
     let mut statement = connection.prepare(&sql)?;
     let threads = statement
         .query_map(params![limit], |row| {
-            Ok(ThreadSummary {
+            Ok(CodexStateThreadSummary {
                 id: row.get(0)?,
                 title: row.get(1)?,
                 cwd: normalize_extended_path(&row.get::<_, String>(2)?),
@@ -138,7 +109,8 @@ pub fn list_thread_messages(
 
 fn parse_thread_message(line: &str, index: usize) -> eyre::Result<Option<ThreadMessage>> {
     let raw_event: RawJson<'_> = facet_json::from_str_borrowed(line)?;
-    let Ok(event) = facet_json::from_str_borrowed::<RolloutEvent<'_>>(raw_event.as_str()) else {
+    let Ok(event) = facet_json::from_str_borrowed::<CodexRolloutEvent<'_>>(raw_event.as_str())
+    else {
         return Ok(None);
     };
     if raw_json_string(event.kind.as_ref()).as_deref() != Some("event_msg") {
@@ -148,7 +120,8 @@ fn parse_thread_message(line: &str, index: usize) -> eyre::Result<Option<ThreadM
     let Some(raw_payload) = event.payload.as_ref() else {
         return Ok(None);
     };
-    let Ok(payload) = facet_json::from_str_borrowed::<RolloutPayload<'_>>(raw_payload.as_str())
+    let Ok(payload) =
+        facet_json::from_str_borrowed::<CodexRolloutEventPayload<'_>>(raw_payload.as_str())
     else {
         return Ok(None);
     };

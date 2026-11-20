@@ -1,34 +1,40 @@
 #![cfg(feature = "dot-jobs")]
-#![expect(
-    clippy::disallowed_macros,
-    clippy::disallowed_methods,
-    reason = "This test checks external JSON-RPC envelopes and exact webhook bytes."
-)]
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use chrono::DateTime;
+use facet::Facet;
 use hmac::Hmac;
 use hmac::Mac;
 use reqwest::Client;
 use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
-use serde_json::Value;
-use serde_json::json;
 use sha2::Sha256;
+use std::env;
+use std::fs::File;
+use std::fs::{self};
+use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use teamy_codex::dot_jobs::DeliveryPhase;
 use teamy_codex::dot_jobs::DotJobClient;
+use teamy_codex::dot_jobs::DotJobResultRequest;
 use teamy_codex::dot_jobs::DotJobServer;
+use teamy_codex::dot_jobs::DotJobStatusRequest;
 use teamy_codex::dot_jobs::JobId;
 use teamy_codex::dot_jobs::JobPhase;
+use teamy_codex::dot_jobs::JobResult;
+use teamy_codex::dot_jobs::JobStatus;
 use teamy_codex::dot_jobs::WebhookDelivery;
 use teamy_codex::dot_jobs::WebhookSubscription;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -47,8 +53,8 @@ struct SubscriptionFile(PathBuf);
 
 impl SubscriptionFile {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("teamy-codex-dot-{}.json", Uuid::new_v4()));
-        std::fs::File::options()
+        let path = env::temp_dir().join(format!("teamy-codex-dot-{}.json", Uuid::new_v4()));
+        File::options()
             .write(true)
             .create_new(true)
             .open(&path)
@@ -59,7 +65,7 @@ impl SubscriptionFile {
 
 impl Drop for SubscriptionFile {
     fn drop(&mut self) {
-        drop(std::fs::remove_file(&self.0));
+        drop(fs::remove_file(&self.0));
     }
 }
 
@@ -104,79 +110,197 @@ impl WebhookDelivery for LocalWebhook {
     }
 }
 
-async fn rpc(http: &Client, endpoint: &str, method: &str, params: Value) -> Value {
-    http.post(format!("{endpoint}/mcp"))
-        .bearer_auth(CONNECTOR)
-        .header("Accept", "application/json, text/event-stream")
-        .json(&json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}))
-        .send()
-        .await
-        .expect("send an authenticated MCP request")
-        .error_for_status()
-        .expect("authenticated MCP request succeeds")
-        .json()
-        .await
-        .expect("MCP response is JSON")
+#[derive(Facet)]
+struct Empty {}
+
+#[derive(Facet)]
+struct RpcRequest<'a, T> {
+    jsonrpc: &'a str,
+    id: u64,
+    method: &'a str,
+    params: T,
 }
 
-async fn call_tool(http: &Client, endpoint: &str, name: &str, arguments: Value) -> Value {
-    let response = rpc(
+#[derive(Facet)]
+struct RpcResponse<T> {
+    result: T,
+}
+
+#[derive(Facet)]
+struct Initialized {
+    capabilities: Capabilities,
+}
+
+#[derive(Facet)]
+struct Capabilities {
+    events: Empty,
+}
+
+#[derive(Facet)]
+struct EventCatalog {
+    events: Vec<EventDefinition>,
+}
+
+#[derive(Facet)]
+struct EventDefinition {
+    name: String,
+}
+
+#[derive(Facet)]
+struct EventSubscription<'a> {
+    name: &'a str,
+    arguments: Empty,
+    delivery: DeliveryDestination<'a>,
+}
+
+#[derive(Facet)]
+struct DeliveryDestination<'a> {
+    mode: &'a str,
+    url: &'a str,
+    #[facet(skip_serializing_if = Option::is_none)]
+    secret: Option<String>,
+}
+
+#[derive(Facet)]
+struct SubscriptionReceipt {
+    id: String,
+    #[facet(rename = "refreshBefore")]
+    refresh_before: String,
+}
+
+#[derive(Facet)]
+struct JobEvent {
+    #[facet(rename = "eventId")]
+    event_id: String,
+    name: String,
+    data: JobIdentity,
+}
+
+#[derive(Facet)]
+struct JobIdentity {
+    job_id: JobId,
+}
+
+#[derive(Facet)]
+struct QueuedJobs {
+    jobs: Vec<JobIdentity>,
+}
+
+#[derive(Facet)]
+struct ClaimedJob {
+    job_id: JobId,
+    prompt: String,
+    claim_id: String,
+}
+
+#[derive(Facet)]
+struct Completion<'a> {
+    job_id: &'a JobId,
+    claim_id: &'a str,
+    reply: &'a str,
+}
+
+#[derive(Facet)]
+struct ToolArguments<'a, T> {
+    name: &'a str,
+    arguments: T,
+}
+
+#[derive(Facet)]
+struct ToolResult<T> {
+    #[facet(rename = "isError")]
+    is_error: Option<bool>,
+    #[facet(rename = "structuredContent")]
+    structured_content: Option<T>,
+}
+
+fn post_mcp(http: &Client, endpoint: &str, bearer: &str) -> reqwest::RequestBuilder {
+    http.post(format!("{endpoint}/mcp"))
+        .bearer_auth(bearer)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+}
+
+async fn rpc<'facet, T: Facet<'facet>, R: Facet<'static>>(
+    http: &Client,
+    endpoint: &str,
+    method: &'facet str,
+    params: T,
+) -> eyre::Result<R> {
+    let body = facet_json::to_vec(&RpcRequest {
+        jsonrpc: "2.0",
+        id: 1,
+        method,
+        params,
+    })?;
+    let response = post_mcp(http, endpoint, CONNECTOR)
+        .body(body)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    let envelope: RpcResponse<R> = facet_json::from_slice(&response)?;
+    Ok(envelope.result)
+}
+
+async fn call_tool<'facet, T: Facet<'facet>, R: Facet<'static>>(
+    http: &Client,
+    endpoint: &str,
+    name: &'facet str,
+    arguments: T,
+) -> eyre::Result<ToolResult<R>> {
+    rpc(
         http,
         endpoint,
         "tools/call",
-        json!({
-            "name": name,
-            "arguments": arguments,
-        }),
+        ToolArguments { name, arguments },
     )
-    .await;
-    assert!(response["error"].is_null(), "{response}");
-    response["result"].clone()
+    .await
 }
 
 async fn subscribe(http: &Client, endpoint: &str) -> eyre::Result<String> {
-    let initialized = rpc(
-        http,
-        endpoint,
-        "initialize",
-        json!({
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": {"name": "local-dot", "version": "1"},
-        }),
-    )
-    .await;
-    assert_eq!(initialized["result"]["capabilities"]["events"], json!({}));
-    let initialized_notification = http
-        .post(format!("{endpoint}/mcp"))
-        .bearer_auth(CONNECTOR)
-        .header("Accept", "application/json, text/event-stream")
-        .json(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}))
+    let initialize = post_mcp(http, endpoint, CONNECTOR)
+        .body(concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","#,
+            r#""capabilities":{},"clientInfo":{"name":"local-dot","version":"1"}}}"#
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    let response: RpcResponse<Initialized> = facet_json::from_slice(&initialize)?;
+    let Empty {} = response.result.capabilities.events;
+    let initialized_notification = post_mcp(http, endpoint, CONNECTOR)
+        .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         .send()
         .await?;
     assert_eq!(initialized_notification.status(), StatusCode::ACCEPTED);
-    let catalog = rpc(http, endpoint, "events/list", json!({})).await;
-    assert_eq!(catalog["result"]["events"][0]["name"], EVENT_NAME);
+    let catalog: EventCatalog = rpc(http, endpoint, "events/list", Empty {}).await?;
+    assert_eq!(catalog.events[0].name, EVENT_NAME);
 
-    let subscription_params = json!({
-        "name": EVENT_NAME,
-        "arguments": {},
-        "delivery": {
-            "mode": "webhook",
-            "url": CALLBACK,
-            "secret": "whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-        }
-    });
-    let subscribed = rpc(http, endpoint, "events/subscribe", subscription_params).await;
-    assert!(subscribed["result"]["id"].is_string(), "{subscribed}");
-    assert!(subscribed["result"]["refreshBefore"].is_string());
-    Ok(subscribed["result"]["id"]
-        .as_str()
-        .expect("subscription id")
-        .to_owned())
+    let subscribed: SubscriptionReceipt = rpc(
+        http,
+        endpoint,
+        "events/subscribe",
+        EventSubscription {
+            name: EVENT_NAME,
+            arguments: Empty {},
+            delivery: DeliveryDestination {
+                mode: "webhook",
+                url: CALLBACK,
+                secret: Some("whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned()),
+            },
+        },
+    )
+    .await?;
+    assert!(subscribed.id.starts_with("sub_"));
+    let _refresh_before = DateTime::parse_from_rfc3339(&subscribed.refresh_before)?;
+    Ok(subscribed.id)
 }
 
-fn check_event(event: &DeliveredEvent, subscription_id: &str) -> eyre::Result<Value> {
+fn check_event(event: &DeliveredEvent, subscription_id: &str) -> eyre::Result<JobEvent> {
     assert_eq!(event.headers["webhook-id"], event.event_id);
     assert_eq!(event.headers["webhook-timestamp"], SIGNED_AT.to_string());
     assert_eq!(
@@ -192,21 +316,25 @@ fn check_event(event: &DeliveredEvent, subscription_id: &str) -> eyre::Result<Va
     mac.update(&event.body);
     mac.verify_slice(&STANDARD.decode(signature)?)
         .expect("valid signature over the delivered bytes");
-    let event_body: Value = serde_json::from_slice(&event.body)?;
-    assert_eq!(event_body["eventId"], event.event_id);
-    assert_eq!(event_body["name"], EVENT_NAME);
+    let event_body: JobEvent = facet_json::from_slice(&event.body)?;
+    assert_eq!(event_body.event_id, event.event_id);
+    assert_eq!(event_body.name, EVENT_NAME);
     Ok(event_body)
 }
 
-async fn assert_claim_denied(http: &Client, endpoint: &str, job_id: &str) -> eyre::Result<()> {
+async fn assert_claim_denied(http: &Client, endpoint: &str, id: &JobId) -> eyre::Result<()> {
+    let body = facet_json::to_vec(&RpcRequest {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: ToolArguments {
+            name: "claim_job",
+            arguments: JobIdentity { job_id: *id },
+        },
+    })?;
     for token in [OTHER, CALLER] {
-        let denied = http
-            .post(format!("{endpoint}/mcp"))
-            .bearer_auth(token)
-            .json(&json!({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": {"name": "claim_job", "arguments": {"job_id": job_id}}
-            }))
+        let denied = post_mcp(http, endpoint, token)
+            .body(body.clone())
             .send()
             .await?;
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
@@ -217,7 +345,7 @@ async fn assert_claim_denied(http: &Client, endpoint: &str, job_id: &str) -> eyr
 struct LoopbackServer {
     endpoint: String,
     shutdown: oneshot::Sender<()>,
-    serving: JoinHandle<std::io::Result<()>>,
+    serving: JoinHandle<io::Result<()>>,
 }
 
 impl LoopbackServer {
@@ -246,6 +374,43 @@ impl LoopbackServer {
     }
 }
 
+async fn run_cli<T: Facet<'static>>(
+    endpoint: &str,
+    args: &[&str],
+    prompt: Option<&str>,
+) -> eyre::Result<T> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_teamy-codex"));
+    command
+        .env("TEAMY_DOT_JOBS_URL", endpoint)
+        .env("TEAMY_DOT_JOBS_CALLER_TOKEN", CALLER)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args(["--debug", "--output-format", "json", "dot-jobs"])
+        .args(args);
+    let output = timeout(Duration::from_secs(10), async {
+        let mut child = command.spawn()?;
+        if let Some(prompt) = prompt {
+            let mut stdin = child.stdin.take().expect("piped CLI stdin");
+            stdin.write_all(prompt.as_bytes()).await?;
+        }
+        child.wait_with_output().await
+    })
+    .await??;
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(!diagnostics.contains(NONCE), "diagnostics leaked job text");
+    assert!(
+        !diagnostics.contains(CALLER),
+        "diagnostics leaked a credential"
+    );
+    assert!(
+        output.status.success(),
+        "Dot job command failed: {diagnostics}"
+    );
+    Ok(facet_json::from_slice(&output.stdout)?)
+}
+
 async fn verify_result(
     http: &Client,
     endpoint: &str,
@@ -262,7 +427,7 @@ async fn verify_result(
     }
     let status = timeout(Duration::from_secs(5), async {
         loop {
-            let status = client.status(id).await?;
+            let status = DotJobStatusRequest { id }.execute(client).await?;
             if status.delivery != DeliveryPhase::Pending {
                 return Ok::<_, eyre::Report>(status);
             }
@@ -277,26 +442,39 @@ async fn verify_result(
         .completion_elapsed_ms
         .expect("completed elapsed time");
     assert!(completion_elapsed >= claim_elapsed);
-    let result = client.result(id).await?;
+    let result = DotJobResultRequest { id }.execute(client).await?;
     assert_eq!(result.id, id);
-    assert_eq!(result.reply, NONCE);
+    assert_eq!(result.reply.as_ref(), NONCE);
+
+    let from_cli: JobResult = run_cli(endpoint, &["result", &id.to_string()], None).await?;
+    assert_eq!(from_cli.id, id);
+    assert_eq!(from_cli.reply.as_ref(), NONCE);
     Ok(())
 }
 
 async fn verify_unsubscribe(http: &Client, endpoint: &str) -> eyre::Result<()> {
-    let params = json!({
-        "name": EVENT_NAME,
-        "arguments": {},
-        "delivery": {"mode": "webhook", "url": CALLBACK}
-    });
     for _ in 0..2 {
-        let removed = rpc(http, endpoint, "events/unsubscribe", params.clone()).await;
-        assert_eq!(removed["result"], json!({}));
+        let Empty {} = rpc(
+            http,
+            endpoint,
+            "events/unsubscribe",
+            EventSubscription {
+                name: EVENT_NAME,
+                arguments: Empty {},
+                delivery: DeliveryDestination {
+                    mode: "webhook",
+                    url: CALLBACK,
+                    secret: None,
+                },
+            },
+        )
+        .await?;
     }
     let denied = http
         .post(format!("{endpoint}/jobs"))
         .bearer_auth(CALLER)
-        .json(&json!({"prompt": "a job after unsubscribing"}))
+        .header("Content-Type", "application/json")
+        .body(r#"{"prompt":"a job after unsubscribing"}"#)
         .send()
         .await?;
     assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -310,24 +488,86 @@ async fn replay_event(
     claim_id: &str,
 ) -> eyre::Result<()> {
     // A receiver may process identical bytes again after a delivery retry.
-    let replayed_event: Value = serde_json::from_slice(&event.body)?;
-    let replayed_job = &replayed_event["data"]["job_id"];
-    let duplicate_claim =
-        call_tool(http, endpoint, "claim_job", json!({"job_id": replayed_job})).await;
-    assert_eq!(duplicate_claim["isError"], true);
-    let duplicate_completion = call_tool(
+    let replayed_event: JobEvent = facet_json::from_slice(&event.body)?;
+    let duplicate_claim: ToolResult<ClaimedJob> = call_tool(
+        http,
+        endpoint,
+        "claim_job",
+        JobIdentity {
+            job_id: replayed_event.data.job_id,
+        },
+    )
+    .await?;
+    assert_eq!(duplicate_claim.is_error, Some(true));
+    let duplicate_completion: ToolResult<JobIdentity> = call_tool(
         http,
         endpoint,
         "complete_job",
-        json!({
-            "job_id": replayed_job,
-            "claim_id": claim_id,
-            "reply": "a second completion must not replace the original"
-        }),
+        Completion {
+            job_id: &replayed_event.data.job_id,
+            claim_id,
+            reply: "a second completion must not replace the original",
+        },
     )
-    .await;
-    assert_eq!(duplicate_completion["isError"], true);
+    .await?;
+    assert_eq!(duplicate_completion.is_error, Some(true));
     Ok(())
+}
+
+async fn run_connector_work(
+    http: &Client,
+    endpoint: &str,
+    client: &DotJobClient,
+    id: &JobId,
+    prompt: &str,
+) -> eyre::Result<String> {
+    let listed: ToolResult<QueuedJobs> =
+        call_tool(http, endpoint, "list_queued_jobs", Empty {}).await?;
+    assert_eq!(
+        &listed.structured_content.expect("queued jobs").jobs[0].job_id,
+        id
+    );
+    let claim: ToolResult<ClaimedJob> =
+        call_tool(http, endpoint, "claim_job", JobIdentity { job_id: *id }).await?;
+    assert_ne!(claim.is_error, Some(true));
+    let claim = claim.structured_content.expect("claimed job");
+    assert_eq!(&claim.job_id, id);
+    assert_eq!(claim.prompt, prompt);
+    let status = DotJobStatusRequest { id: *id };
+    assert_eq!(status.execute(client).await?.phase, JobPhase::Claimed);
+
+    let wrong_claim: ToolResult<JobIdentity> = call_tool(
+        http,
+        endpoint,
+        "complete_job",
+        Completion {
+            job_id: id,
+            claim_id: &Uuid::nil().to_string(),
+            reply: "must not complete someone else's claim",
+        },
+    )
+    .await?;
+    assert_eq!(wrong_claim.is_error, Some(true));
+    let status = DotJobStatusRequest { id: *id };
+    assert_eq!(status.execute(client).await?.phase, JobPhase::Claimed);
+
+    let complete: ToolResult<JobIdentity> = call_tool(
+        http,
+        endpoint,
+        "complete_job",
+        Completion {
+            job_id: id,
+            claim_id: &claim.claim_id,
+            reply: NONCE,
+        },
+    )
+    .await?;
+    assert_ne!(complete.is_error, Some(true));
+    assert_eq!(
+        &complete.structured_content.expect("completed job").job_id,
+        id
+    );
+    Ok(claim.claim_id)
 }
 
 #[tokio::test]
@@ -352,7 +592,7 @@ async fn dot_job_round_trip_rejects_duplicate_work_and_unauthorized_access() -> 
 
     let subscription_id = subscribe(&http, &loopback.endpoint).await?;
     assert_eq!(webhook.verified.load(Ordering::SeqCst), 1);
-    assert!(std::fs::metadata(&subscriptions.0)?.len() > 0);
+    assert!(fs::metadata(&subscriptions.0)?.len() > 0);
     loopback.stop().await?;
 
     // Restart with the existing subscription and the same webhook receiver.
@@ -367,66 +607,21 @@ async fn dot_job_round_trip_rejects_duplicate_work_and_unauthorized_access() -> 
     let client = DotJobClient::new(endpoint, CALLER)?;
 
     let prompt = format!("Echo this nonce exactly: {NONCE}");
-    let submitted = client.submit(&prompt).await?;
+    let submitted: JobStatus = run_cli(endpoint, &["submit"], Some(&prompt)).await?;
     assert_eq!(submitted.phase, JobPhase::Queued);
     let id = submitted.id;
-    let job_id = id.to_string();
 
     let event = timeout(Duration::from_secs(5), events.recv())
         .await?
         .expect("the submitted job emitted an event");
     let event_body = check_event(&event, &subscription_id)?;
-    assert_eq!(event_body["data"]["job_id"], job_id);
+    assert_eq!(event_body.data.job_id, id);
     assert!(!String::from_utf8_lossy(&event.body).contains(NONCE));
 
-    assert_claim_denied(&http, endpoint, &job_id).await?;
-
-    let listed = call_tool(&http, endpoint, "list_queued_jobs", json!({})).await;
-    assert_eq!(listed["structuredContent"]["jobs"][0]["job_id"], job_id);
-    let delivered_job = event_body["data"]["job_id"].clone();
-    let claim = call_tool(
-        &http,
-        endpoint,
-        "claim_job",
-        json!({"job_id": delivered_job}),
-    )
-    .await;
-    assert_ne!(claim["isError"], true);
-    assert_eq!(claim["structuredContent"]["job_id"], job_id);
-    assert_eq!(claim["structuredContent"]["prompt"], prompt);
-    assert_eq!(client.status(id).await?.phase, JobPhase::Claimed);
-    let claim_id = claim["structuredContent"]["claim_id"]
-        .as_str()
-        .expect("claim identity");
-
-    let wrong_claim = call_tool(
-        &http,
-        endpoint,
-        "complete_job",
-        json!({
-            "job_id": delivered_job,
-            "claim_id": Uuid::nil().to_string(),
-            "reply": "must not complete someone else's claim"
-        }),
-    )
-    .await;
-    assert_eq!(wrong_claim["isError"], true);
-    assert_eq!(client.status(id).await?.phase, JobPhase::Claimed);
-
-    let complete = call_tool(
-        &http,
-        endpoint,
-        "complete_job",
-        json!({
-            "job_id": delivered_job,
-            "claim_id": claim_id,
-            "reply": NONCE
-        }),
-    )
-    .await;
-    assert_ne!(complete["isError"], true, "{complete}");
-
-    replay_event(&http, endpoint, &event, claim_id).await?;
+    assert_claim_denied(&http, endpoint, &id).await?;
+    let claim_id =
+        run_connector_work(&http, endpoint, &client, &event_body.data.job_id, &prompt).await?;
+    replay_event(&http, endpoint, &event, &claim_id).await?;
     verify_result(&http, endpoint, &client, id).await?;
     verify_unsubscribe(&http, endpoint).await?;
 

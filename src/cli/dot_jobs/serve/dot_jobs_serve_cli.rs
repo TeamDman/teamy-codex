@@ -1,14 +1,17 @@
-use super::super::dot_jobs_cli::{CALLER_TOKEN_ENV, required_env, wait_for_cancellation};
+use super::super::dot_jobs_cli::CALLER_TOKEN_ENV;
+use super::super::dot_jobs_cli::required_env;
 use crate::cli::output::CliOutput;
-use crate::dot_jobs::{DotJobServer, HttpsWebhookDelivery};
+use crate::dot_jobs::DotJobServer;
+use crate::dot_jobs::HttpsWebhookDelivery;
 use arbitrary::Arbitrary;
-use eyre::{Context, bail};
+use eyre::Context;
+use eyre::bail;
 use facet::Facet;
 use figue as args;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use teamy_cancellation::CancellationToken;
+use teamy_cancellation::CancellationScope;
 use tokio::net::TcpListener;
 
 /// Start the dedicated Dot jobs service on loopback.
@@ -27,7 +30,7 @@ pub struct DotJobsServeArgs {
 impl DotJobsServeArgs {
     pub(in crate::cli::dot_jobs) async fn invoke(
         self,
-        cancellation: CancellationToken,
+        cancellation: CancellationScope,
     ) -> eyre::Result<CliOutput> {
         let address = self
             .listen
@@ -52,7 +55,7 @@ impl DotJobsServeArgs {
         let address = listener.local_addr()?;
         tracing::info!(%address, "Dot jobs service listening");
         axum::serve(listener, server.router())
-            .with_graceful_shutdown(async move { wait_for_cancellation(&cancellation).await })
+            .with_graceful_shutdown(cancellation.cancelled())
             .await
             .wrap_err("Dot jobs service stopped with an error")?;
         Ok(CliOutput::none(None))

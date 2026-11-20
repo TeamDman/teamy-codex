@@ -4,32 +4,43 @@
 mod synthetic_sender;
 
 use std::io::Write;
+use std::io::{self};
+use std::str;
 use teamy_codex::telemetry::terminal_capture::TerminalCapture;
-use teamy_codex::telemetry::terminal_view::{
-    TelemetryCursor, detail_rows, detail_text, event_summary, print_above, write_event,
-};
-use teamy_tracing::telemetry::{
-    Attribute, RecordStore, StoreLimits, TelemetryRecord, TelemetryValue,
-};
+use teamy_codex::telemetry::terminal_view::TelemetryCursor;
+use teamy_codex::telemetry::terminal_view::detail_rows;
+use teamy_codex::telemetry::terminal_view::detail_text;
+use teamy_codex::telemetry::terminal_view::detail_update;
+use teamy_codex::telemetry::terminal_view::event_summary;
+use teamy_codex::telemetry::terminal_view::print_above;
+use teamy_codex::telemetry::terminal_view::write_event;
+use teamy_tracing::telemetry::Attribute;
+use teamy_tracing::telemetry::RecordStore;
+use teamy_tracing::telemetry::StoreLimits;
+use teamy_tracing::telemetry::TelemetryRecord;
+use teamy_tracing::telemetry::TelemetryValue;
+use tokio::net::TcpListener;
+use tokio::runtime::Builder;
+use tokio::task::spawn_blocking;
 use tracing_subscriber::fmt::MakeWriter;
 
 struct Broken;
 impl Write for Broken {
-    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-        Err(std::io::Error::other("synthetic sink failure"))
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::Error::other("synthetic sink failure"))
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
 struct FlushBroken;
 impl Write for FlushBroken {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         Ok(buf.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other("synthetic flush failure"))
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::Error::other("synthetic flush failure"))
     }
 }
 
@@ -72,7 +83,7 @@ fn cursor_counts_loss_and_does_not_repeat_records() {
         ),
         (1, 1, 2)
     );
-    assert!(cursor.take(&store).is_empty());
+    assert_eq!(cursor.take(&store).len(), 0);
     assert!(event_summary(&result_record()).contains("output truncated"));
 }
 
@@ -133,7 +144,8 @@ fn result_and_decision_summaries_show_only_known_safe_values() {
 
 #[test]
 fn selection_uses_stable_sequence_and_marks_evicted_records() {
-    use teamy_codex::telemetry::terminal_navigation::{Navigation, Screen};
+    use teamy_codex::telemetry::terminal_navigation::Navigation;
+    use teamy_codex::telemetry::terminal_navigation::Screen;
     let mut store = RecordStore::new(StoreLimits {
         max_records: 2,
         max_logical_bytes: 8192,
@@ -175,7 +187,10 @@ fn details_preserve_long_arguments_and_escape_controls() {
 
 #[test]
 fn powershell_preview_preserves_raw_data_and_does_not_guess_an_implicit_shell() {
-    use teamy_codex::telemetry::{FieldValue, ShellKind, command_detail, from_telemetry_record};
+    use teamy_codex::telemetry::FieldValue;
+    use teamy_codex::telemetry::ShellKind;
+    use teamy_codex::telemetry::command_detail;
+    use teamy_codex::telemetry::from_telemetry_record;
     let mut record = result_record();
     record.resource_attributes.push(Attribute {
         key: "service.instance.id".into(),
@@ -270,7 +285,9 @@ fn string_truncation_flag_is_supported_without_claiming_complete_output() {
 
 #[test]
 fn adapted_tool_records_correlate_without_inventing_a_source() {
-    use teamy_codex::telemetry::{Correlation, correlate, from_telemetry_record};
+    use teamy_codex::telemetry::Correlation;
+    use teamy_codex::telemetry::correlate;
+    use teamy_codex::telemetry::from_telemetry_record;
     let mut result = result_record();
     result.attributes.extend([
         Attribute {
@@ -305,7 +322,7 @@ fn adapted_tool_records_correlate_without_inventing_a_source() {
 #[test]
 fn detail_correlation_updates_after_late_result_and_keeps_uncertainty_visible() {
     use teamy_codex::telemetry::Correlation;
-    use teamy_codex::telemetry::terminal_view::{detail_cache, detail_update};
+    use teamy_codex::telemetry::terminal_view::detail_cache;
     let mut store = RecordStore::new(StoreLimits {
         max_records: 8,
         max_logical_bytes: 32768,
@@ -412,7 +429,7 @@ fn detail_correlation_requires_identity_and_does_not_cross_sources() {
         tool_link(&store, 1).unwrap().correlation,
         Correlation::Unmatched
     );
-    assert!(teamy_codex::telemetry::terminal_view::detail_update(&store, 1, 80, None).is_none());
+    assert!(detail_update(&store, 1, 80, None).is_none());
 }
 
 #[test]
@@ -490,22 +507,24 @@ fn replay_retains_record_if_flush_fails() {
 
 #[test]
 fn hidden_console_retains_logs_until_visible() {
-    use teamy_codex::telemetry::terminal_view::{TerminalState, process_log_batch_limit};
+    use teamy_codex::telemetry::terminal_view::TerminalState;
+    use teamy_codex::telemetry::terminal_view::process_log_batch_limit;
     let capture = TerminalCapture::default();
     write!(capture.make_writer(), "while hidden").unwrap();
-    assert!(
+    assert_eq!(
         capture
             .snapshot_limit(process_log_batch_limit(TerminalState::Hidden))
             .unwrap()
             .0
-            .is_empty()
+            .len(),
+        0
     );
     let (pending, _) = capture
         .snapshot_limit(process_log_batch_limit(TerminalState::Visible))
         .unwrap();
     assert_eq!(pending[0].1, "while hidden");
     capture.acknowledge(pending[0].0).unwrap();
-    assert!(capture.snapshot().unwrap().0.is_empty());
+    assert_eq!(capture.snapshot().unwrap().0.len(), 0);
 }
 
 #[test]
@@ -531,17 +550,18 @@ fn event_file_is_facet_ndjson_and_returns_write_failures() {
     let mut bytes = Vec::new();
     write_event(&mut bytes, &record).unwrap();
     assert_eq!(bytes.last(), Some(&b'\n'));
-    let decoded: TelemetryRecord =
-        owned_facet_json::from_str(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    let decoded: TelemetryRecord = facet_json::from_str(str::from_utf8(&bytes).unwrap()).unwrap();
     assert_eq!(decoded, record);
     assert!(write_event(Broken, &record).is_err());
 }
 
 #[test]
 fn inline_backend_inserts_safe_log_above_view() {
+    use ratatui::Terminal;
+    use ratatui::TerminalOptions;
+    use ratatui::Viewport;
     use ratatui::backend::TestBackend;
     use ratatui::widgets::Paragraph;
-    use ratatui::{Terminal, TerminalOptions, Viewport};
     let mut terminal = Terminal::with_options(
         TestBackend::new(48, 8),
         TerminalOptions {
@@ -571,14 +591,13 @@ fn inline_backend_inserts_safe_log_above_view() {
 
 #[test]
 fn loopback_receiver_accepts_synthetic_protobuf_and_shuts_down() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use std::sync::Mutex;
     use teamy_codex::telemetry::Correlation;
-    use teamy_codex::telemetry::terminal_view::{detail_cache, detail_update};
-    use teamy_tracing::telemetry::otlp_http::{Receiver, ReceiverLimits};
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    use teamy_codex::telemetry::terminal_view::detail_cache;
+    use teamy_tracing::telemetry::otlp_http::Receiver;
+    use teamy_tracing::telemetry::otlp_http::ReceiverLimits;
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
         let store = Arc::new(Mutex::new(RecordStore::default()));
         let receiver = Receiver::bind_loopback(0, ReceiverLimits::default(), Arc::clone(&store))
@@ -586,7 +605,7 @@ fn loopback_receiver_accepts_synthetic_protobuf_and_shuts_down() {
             .unwrap();
         let address = receiver.address();
         assert!(address.ip().is_loopback());
-        tokio::task::spawn_blocking(move || synthetic_sender::send(address.port()))
+        spawn_blocking(move || synthetic_sender::send(address.port()))
             .await
             .unwrap()
             .unwrap();
@@ -613,7 +632,7 @@ fn loopback_receiver_accepts_synthetic_protobuf_and_shuts_down() {
         assert!(text.contains("Related codex.tool_decision"));
         assert!(text.contains("producer source unknown"));
         receiver.shutdown().await.unwrap();
-        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        let listener = TcpListener::bind(address).await.unwrap();
         drop(listener);
     });
 }

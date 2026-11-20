@@ -5,6 +5,7 @@ use figue as args;
 use teamy_cancellation::StopAfterArgs;
 
 #[derive(Facet, Arbitrary, Debug, Default, PartialEq)]
+#[facet(rename_all = "kebab-case")]
 pub struct GlobalArgs {
     /// Override the Codex home directory. Defaults to `%USERPROFILE%\\.codex`.
     #[facet(args::named)]
@@ -32,6 +33,8 @@ pub struct GlobalArgs {
     pub stop_after: StopAfterArgs,
 
     /// Render results as text, JSON, or CSV.
+    ///
+    /// Defaults to text on an interactive terminal and JSON when redirected.
     #[facet(args::named)]
     #[arbitrary(default)]
     pub output_format: Option<OutputFormat>,

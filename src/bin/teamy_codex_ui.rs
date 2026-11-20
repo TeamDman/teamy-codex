@@ -1,6 +1,7 @@
 #[cfg(windows)]
+use teamy_codex::telemetry::tray_child;
 fn main() -> eyre::Result<()> {
-    teamy_codex::telemetry::tray_child::main()
+    tray_child::main()
 }
 
 #[cfg(not(windows))]

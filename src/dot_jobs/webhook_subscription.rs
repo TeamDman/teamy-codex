@@ -1,11 +1,18 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use eyre::{Result, bail, eyre};
-use hmac::{Hmac, Mac};
+use eyre::Result;
+use eyre::bail;
+use eyre::eyre;
+use hmac::Hmac;
+use hmac::Mac;
 use reqwest::Url;
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::CONTENT_TYPE;
+use reqwest::header::HeaderMap;
+use reqwest::header::HeaderValue;
 use sha2::Sha256;
-use std::fmt::{self, Debug, Formatter};
+use std::fmt::Debug;
+use std::fmt::Formatter;
+use std::fmt::{self};
 
 /// A verified destination's identity, address, and Standard Webhooks key.
 #[derive(Clone)]
@@ -177,19 +184,19 @@ mod tests {
             "https://user:pass@example.com/webhook",
             "https://example.com/webhook#fragment",
         ] {
-            assert!(
+            drop(
                 WebhookSubscription::new("test".to_string(), Url::parse(url).unwrap(), SECRET)
-                    .is_err()
+                    .expect_err("invalid callback URL"),
             );
         }
         for secret in ["x", "whsec_*&%%", "whsec_YQ=="] {
-            assert!(
+            drop(
                 WebhookSubscription::new(
                     "test".to_string(),
                     Url::parse("https://example.com/webhook").unwrap(),
                     secret,
                 )
-                .is_err()
+                .expect_err("invalid webhook secret"),
             );
         }
     }

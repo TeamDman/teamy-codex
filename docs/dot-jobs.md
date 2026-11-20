@@ -67,8 +67,8 @@ gateway handles OAuth discovery, token validation and public TLS.
    cargo run --locked --features dot-jobs -- --output-format json dot-jobs status $jobId
    ```
 
-   Check status until `phase` is `Completed` and `delivery` is
-   `Accepted`. Review `delivery_elapsed_ms`, `claim_elapsed_ms` and
+   Check status until `phase` is `completed` and `delivery` is
+   `accepted`. Review `delivery_elapsed_ms`, `claim_elapsed_ms` and
    `completion_elapsed_ms`. Webhook receipt and tool actions are recorded
    separately, so a claim can appear before the delivery acknowledgement.
 
@@ -93,6 +93,8 @@ reclaim of claimed jobs. Use a fresh service instance for the smoke test.
 
 Enable the `dot-jobs` feature and use
 `teamy_codex::dot_jobs::DotJobClient::new(base_url, caller_token)`.
-Call `submit(prompt)` for a `JobStatus` with the generated `JobId`,
-`status(job_id)` for current phase and timings, and `result(job_id)` for
-the completed `JobResult`. The async methods share the CLI's transport.
+Execute `SubmitDotJobRequest { prompt }` for a `JobStatus` with the
+generated `JobId`. Build the prompt with `JobPrompt::try_from(text)`.
+Execute `DotJobStatusRequest { id }` for the current phase and timings,
+or `DotJobResultRequest { id }` for the completed `JobResult`. Each
+request uses `.execute(&client).await`, the same path the CLI uses.

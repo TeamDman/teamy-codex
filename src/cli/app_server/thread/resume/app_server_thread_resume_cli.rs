@@ -1,13 +1,15 @@
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::output::CliOutput;
-use crate::codex_app_server_process::{ThreadTarget, run_turn_owned};
-use crate::codex_app_server_stdio::TurnOutcome;
+use crate::codex_app_server_process::AppServerThreadTarget;
+use crate::codex_app_server_process::run_turn_owned;
+use crate::codex_app_server_stdio::AppServerTurnOutcome;
 use arbitrary::Arbitrary;
 use eyre::Context;
 use facet::Facet;
 use figue as args;
 use std::process::Command;
-use teamy_cancellation::CancellationToken;
+use teamy_cancellation::CancellationScope;
+use tokio::task::spawn_blocking;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct AppServerThreadResumeArgs {
@@ -32,16 +34,14 @@ impl AppServerThreadResumeArgs {
     pub async fn invoke(
         self,
         global_args: &GlobalArgs,
-        cancellation_token: CancellationToken,
+        cancellation: CancellationScope,
     ) -> eyre::Result<CliOutput> {
         let mut command = Command::new(self.codex_bin.as_deref().unwrap_or("codex"));
         command.args(["app-server", "--stdio"]);
         if let Some(codex_home) = global_args.codex_home.as_deref() {
             command.env("CODEX_HOME", codex_home);
         }
-        let outcome = self
-            .invoke_with_command(command, cancellation_token)
-            .await?;
+        let outcome = self.invoke_with_command(command, cancellation).await?;
         // A model turn is open-ended and can involve user-driven work or cancellation.
         Ok(CliOutput::facet(outcome, None))
     }
@@ -49,18 +49,17 @@ impl AppServerThreadResumeArgs {
     async fn invoke_with_command(
         self,
         mut command: Command,
-        cancellation_token: CancellationToken,
-    ) -> eyre::Result<TurnOutcome> {
-        cancellation_token.bail_if_cancelled()?;
-        let worker_token = cancellation_token.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        cancellation: CancellationScope,
+    ) -> eyre::Result<AppServerTurnOutcome> {
+        let worker_cancellation = cancellation.clone();
+        let outcome = spawn_blocking(move || {
             run_turn_owned(
                 &mut command,
-                ThreadTarget::Resume {
+                AppServerThreadTarget::Resume {
                     thread_id: self.thread_id,
                 },
                 self.prompt,
-                &worker_token,
+                &worker_cancellation,
             )
         })
         .await
@@ -72,8 +71,10 @@ impl AppServerThreadResumeArgs {
 #[cfg(all(test, windows))]
 mod tests {
     use super::AppServerThreadResumeArgs;
-    use crate::codex_app_server_stdio::TurnFinalStatus;
+    use crate::codex_app_server_stdio::AppServerTurnFinalStatus;
     use std::process::Command;
+    use std::thread::sleep;
+    use std::thread::spawn;
     use std::time::Duration;
     use teamy_cancellation::CancellationToken;
 
@@ -100,11 +101,11 @@ mod tests {
              [Console]::Out.WriteLine('{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr_existing\",\"turn\":{\"id\":\"turn_failed\",\"status\":\"failed\",\"error\":{\"message\":\"fake failure\"}}}}'); \
              [Console]::In.ReadToEnd() | Out-Null",
         ]);
-        let outcome = args
-            .invoke_with_command(command, CancellationToken::new())
+        let outcome = CancellationToken::new()
+            .with_async_scope(|cancellation| args.invoke_with_command(command, cancellation))
             .await
             .unwrap();
-        assert_eq!(outcome.status, TurnFinalStatus::Failed);
+        assert_eq!(outcome.status, AppServerTurnFinalStatus::Failed);
         assert_eq!(outcome.error_message.as_deref(), Some("fake failure"));
     }
 
@@ -133,15 +134,15 @@ mod tests {
         ]);
         let cancellation_token = CancellationToken::new();
         let cancel_from_thread = cancellation_token.clone();
-        let cancel_worker = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(1));
+        let cancel_worker = spawn(move || {
+            sleep(Duration::from_secs(1));
             cancel_from_thread.request_cancel("test CLI interruption");
         });
-        let outcome = args
-            .invoke_with_command(command, cancellation_token)
+        let outcome = cancellation_token
+            .with_async_scope(|cancellation| args.invoke_with_command(command, cancellation))
             .await
             .unwrap();
         cancel_worker.join().unwrap();
-        assert_eq!(outcome.status, TurnFinalStatus::Interrupted);
+        assert_eq!(outcome.status, AppServerTurnFinalStatus::Interrupted);
     }
 }

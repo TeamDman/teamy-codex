@@ -1,6 +1,10 @@
 //! Convert admitted OTLP records without conflating the two Facet dependency identities.
-use super::{CodexEvent, Field, FieldValue};
-use teamy_tracing::telemetry::{Attribute, TelemetryRecord, TelemetryValue};
+use super::CodexEvent;
+use super::Field;
+use super::FieldValue;
+use teamy_tracing::telemetry::Attribute;
+use teamy_tracing::telemetry::TelemetryRecord;
+use teamy_tracing::telemetry::TelemetryValue;
 
 fn field(attribute: &Attribute) -> Field {
     Field {

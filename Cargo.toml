@@ -10,18 +10,17 @@ readme = "README.md"
 repository = "https://github.com/TeamDman/teamy-codex"
 keywords = ["cli", "codex"]
 categories = ["command-line-utilities"]
+documentation = "https://github.com/TeamDman/teamy-codex"
 
 [lib]
 name = "teamy_codex"
 path = "src/lib.rs"
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"], optional = true }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"], optional = true }
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"], optional = true }
 hmac = { version = "0.12.1", default-features = false, optional = true }
-reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"], optional = true }
-serde = { version = "1.0", features = ["derive"], optional = true }
-serde_json = { version = "1.0", optional = true }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"], optional = true }
 subtle = { version = "2.6.1", default-features = false, optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 arbitrary = { version = "1.4.1", features = ["derive"] }
@@ -32,11 +31,11 @@ unicode-width = "0.2"
 color-eyre = "0.6.5"
 dirs = "6.0.0"
 eyre = "0.6.12"
-facet = { git = "https://github.com/TeamDman/facet.git", rev = "23ad4dcd0", package = "facet", features = ["uuid", "compact_str", "chrono", "net"] }
-facet-csv = { git = "https://github.com/TeamDman/facet.git", rev = "23ad4dcd0", package = "facet-csv" }
-facet-json = { git = "https://github.com/TeamDman/facet.git", rev = "23ad4dcd0", package = "facet-json" }
-facet-pretty = { git = "https://github.com/TeamDman/facet.git", rev = "23ad4dcd0", package = "facet-pretty" }
-figue = { git = "https://github.com/TeamDman/facet.git", rev = "23ad4dcd0", package = "figue", features = ["arbitrary"] }
+facet = { package = "teamy-facet", version = "=0.50.0-rc.10", features = ["uuid", "compact_str", "chrono", "net"] }
+facet-csv = { package = "teamy-facet-csv", version = "=0.50.0-rc.12" }
+facet-json = { package = "teamy-facet-json", version = "=0.50.0-rc.12" }
+facet-pretty = { package = "teamy-facet-pretty", version = "=0.50.0-rc.8" }
+figue = { package = "teamy-figue", version = "=6.0.0-rc.8", features = ["arbitrary"] }
 humantime = "2.3.0"
 rusqlite = { version = "0.32.1", features = ["backup", "bundled"] }
 sha2 = "0.10.9"
@@ -46,13 +45,11 @@ tracing-subscriber = { version = "0.3.19", default-features = false, features = 
     "ansi",
     "env-filter",
     "fmt",
-    "json",
     "registry",
 ] }
 tracing-tracy = { version = "0.11", optional = true, default-features = false, features = ["enable", "system-tracing", "context-switch-tracing", "sampling", "code-transfer", "callstack-inlines", "only-localhost"] }
-teamy-cancellation = { git = "https://github.com/TeamDman/teamy-cancellation.git", rev = "7c77848", features = ["figue", "arbitrary"] }
-teamy-tracing = { git = "https://github.com/TeamDman/teamy-tracing.git", rev = "207658ceacef0a756bec704a05d6cc1db3536f20", features = ["otlp-http"], optional = true }
-owned-facet-json = { package = "teamy-facet-json", version = "=0.50.0-rc.9", default-features = false, optional = true }
+teamy-cancellation = { version = "=0.8.3", features = ["async", "figue", "arbitrary", "io"] }
+teamy-tracing = { version = "=0.2.3", default-features = false }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"], optional = true }
 
 [dev-dependencies]
@@ -67,9 +64,9 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [features]
-dot-jobs = ["dep:axum", "dep:base64", "dep:hmac", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:subtle", "dep:uuid"]
+dot-jobs = ["dep:axum", "dep:base64", "dep:hmac", "dep:reqwest", "dep:subtle", "dep:uuid"]
 default = ["telemetry"]
-telemetry = ["dep:teamy-tracing", "dep:owned-facet-json", "dep:ratatui"]
+telemetry = ["teamy-tracing/otlp-http", "dep:ratatui"]
 windows-tray = ["telemetry", "windows/Wdk_System_Threading", "windows/Win32_Foundation", "windows/Win32_Graphics_Gdi", "windows/Win32_Security", "windows/Win32_System_Kernel", "windows/Win32_System_LibraryLoader", "windows/Win32_System_Pipes", "windows/Win32_System_Threading", "windows/Win32_UI_Shell", "windows/Win32_UI_WindowsAndMessaging"]
 ui-process-fixtures = ["windows-tray"]
 extended_observability = []
@@ -91,7 +88,7 @@ path = "tests/support/codex_ui_fixture.rs"
 required-features = ["ui-process-fixtures"]
 
 [build-dependencies]
-embed-resource = "3.0.6"
+embed-resource = { package = "teamy-embed-resource", version = "=0.1.0", default-features = false }
 
 [lints.rust]
 ambiguous_negative_literals = "warn"
@@ -104,6 +101,10 @@ unsafe_op_in_unsafe_fn = "warn"
 unused_lifetimes = "warn"
 
 [lints.clippy]
+absolute_paths = "warn"
+disallowed_macros = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
 cargo = { level = "warn", priority = -1 }
 complexity = { level = "warn", priority = -1 }
 correctness = { level = "warn", priority = -1 }

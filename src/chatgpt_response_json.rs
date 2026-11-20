@@ -3,8 +3,23 @@
 //! This is an intentionally narrow importer for an undocumented JSON shape, not
 //! a client for `ChatGPT`'s browser-only backend. It never handles credentials.
 
-use eyre::{Context, bail};
-use facet::Facet;
+mod chatgpt_conversation_message;
+mod chatgpt_conversation_message_author;
+mod chatgpt_conversation_message_text_content;
+mod chatgpt_conversation_page_info;
+mod chatgpt_conversation_response;
+mod chatgpt_transcript;
+mod chatgpt_transcript_message;
+
+use chatgpt_conversation_message::ChatgptConversationMessage;
+use chatgpt_conversation_message_author::ChatgptConversationMessageAuthor;
+use chatgpt_conversation_message_text_content::ChatgptConversationMessageTextContent;
+use chatgpt_conversation_page_info::ChatgptConversationPageInfo;
+use chatgpt_conversation_response::ChatgptConversationResponse;
+pub use chatgpt_transcript::ChatgptTranscript;
+pub use chatgpt_transcript_message::ChatgptTranscriptMessage;
+use eyre::Context;
+use eyre::bail;
 use facet_json::RawJson;
 use std::collections::HashSet;
 use std::fs::File;
@@ -13,58 +28,6 @@ use std::path::Path;
 
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const CONVERSATION_URL_PREFIX: &str = "https://chatgpt.com/c/";
-
-#[derive(Facet, Debug)]
-pub struct ChatgptTranscript {
-    pub conversation_id: String,
-    pub messages: Vec<ChatgptTranscriptMessage>,
-}
-
-#[derive(Facet, Debug)]
-pub struct ChatgptTranscriptMessage {
-    /// Zero-based position in the source response's `messages` array.
-    pub source_index: usize,
-    pub role: String,
-    /// Preserve each text part exactly, without introducing separators.
-    pub parts: Vec<String>,
-}
-
-#[derive(Facet)]
-struct Response<'a> {
-    conversation_id: RawJson<'a>,
-    messages: Vec<RawJson<'a>>,
-    page_info: RawJson<'a>,
-    async_status: Option<RawJson<'a>>,
-    context_truncation_continuation: Option<RawJson<'a>>,
-}
-
-#[derive(Facet)]
-struct PageInfo {
-    has_previous_page: bool,
-    has_next_page: bool,
-}
-
-#[derive(Facet)]
-struct Message<'a> {
-    id: RawJson<'a>,
-    author: RawJson<'a>,
-    channel: Option<RawJson<'a>>,
-    recipient: Option<RawJson<'a>>,
-    end_turn: Option<RawJson<'a>>,
-    status: Option<RawJson<'a>>,
-    content: Option<RawJson<'a>>,
-}
-
-#[derive(Facet)]
-struct Author {
-    role: String,
-}
-
-#[derive(Facet)]
-struct TextContent<'a> {
-    content_type: String,
-    parts: Vec<RawJson<'a>>,
-}
 
 /// Read at most one complete local response file and extract user/final text.
 ///
@@ -98,7 +61,7 @@ fn parse_chatgpt_response(
     contents: &str,
     conversation_url: Option<&str>,
 ) -> eyre::Result<ChatgptTranscript> {
-    let response: Response<'_> =
+    let response: ChatgptConversationResponse<'_> =
         facet_json::from_str_borrowed(contents).wrap_err("invalid ChatGPT response JSON")?;
     let conversation_id = json_string(&response.conversation_id, "conversation_id")?;
     if !is_uuid(&conversation_id) {
@@ -108,7 +71,7 @@ fn parse_chatgpt_response(
         validate_conversation_url(url, &conversation_id)?;
     }
 
-    let page_info: PageInfo = facet_json::from_str(response.page_info.as_str())
+    let page_info: ChatgptConversationPageInfo = facet_json::from_str(response.page_info.as_str())
         .wrap_err("response is missing valid page_info pagination flags")?;
     if page_info.has_previous_page || page_info.has_next_page {
         bail!("response contains only one page; supply a complete conversation response");
@@ -122,10 +85,12 @@ fn parse_chatgpt_response(
     let mut messages = Vec::new();
     let mut seen_ids = HashSet::new();
     for (source_index, raw) in response.messages.iter().enumerate() {
-        let message: Message<'_> = facet_json::from_str_borrowed(raw.as_str())
-            .wrap_err_with(|| format!("invalid message at source index {source_index}"))?;
-        let author: Author = facet_json::from_str(message.author.as_str())
-            .wrap_err_with(|| format!("invalid author at source index {source_index}"))?;
+        let message: ChatgptConversationMessage<'_> =
+            facet_json::from_str_borrowed(raw.as_str())
+                .wrap_err_with(|| format!("invalid message at source index {source_index}"))?;
+        let author: ChatgptConversationMessageAuthor =
+            facet_json::from_str(message.author.as_str())
+                .wrap_err_with(|| format!("invalid author at source index {source_index}"))?;
         let channel = optional_json_string(message.channel.as_ref(), "channel")?;
         let selected_role = match author.role.as_str() {
             "user" => Some("user"),
@@ -160,8 +125,10 @@ fn parse_chatgpt_response(
         let raw_content = message.content.as_ref().ok_or_else(|| {
             eyre::eyre!("selected message at source index {source_index} has no content")
         })?;
-        let content: TextContent<'_> = facet_json::from_str_borrowed(raw_content.as_str())
-            .wrap_err_with(|| format!("invalid selected content at source index {source_index}"))?;
+        let content: ChatgptConversationMessageTextContent<'_> =
+            facet_json::from_str_borrowed(raw_content.as_str()).wrap_err_with(|| {
+                format!("invalid selected content at source index {source_index}")
+            })?;
         if content.content_type != "text" {
             bail!(
                 "selected message at source index {source_index} has non-text content type {}",
@@ -232,6 +199,7 @@ fn is_uuid(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::repeat;
 
     const ID: &str = "11111111-2222-4333-8444-555555555555";
     const URL: &str = "https://chatgpt.com/c/11111111-2222-4333-8444-555555555555";
@@ -352,7 +320,7 @@ mod tests {
 
     #[test]
     fn refuses_oversized_input_before_parsing() {
-        let input = std::io::repeat(b' ').take(MAX_RESPONSE_BYTES + 1);
+        let input = repeat(b' ').take(MAX_RESPONSE_BYTES + 1);
         let error = read_bounded(input).expect_err("oversized input must fail");
         assert!(error.to_string().contains("input limit"));
     }

@@ -1,9 +1,12 @@
 use crate::cli::output::CliOutput;
-use crate::usage::{UsageGroup, UsageQuery, records::query_usage_file};
+use crate::usage::UsageGroup;
+use crate::usage::UsageQuery;
+use crate::usage::records::query_usage_file;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct UsageRecordsArgs {
@@ -40,11 +43,11 @@ impl UsageRecordsArgs {
         };
         let report = query_usage_file(Path::new(&self.input), &query)?;
         // Bounded 32 MiB export parsing and aggregation: setup plus 100 ms/MiB.
-        let threshold = Some(std::time::Duration::from_millis(5200).saturating_add(
-            std::time::Duration::from_millis(
+        let threshold = Some(
+            Duration::from_millis(5200).saturating_add(Duration::from_millis(
                 u64::try_from(report.records_read).unwrap_or(u64::MAX),
-            ),
-        ));
+            )),
+        );
         Ok(CliOutput::facet(report, threshold))
     }
 }
@@ -52,16 +55,19 @@ impl UsageRecordsArgs {
 #[cfg(test)]
 mod budget_tests {
     use super::UsageRecordsArgs;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::env::temp_dir;
+    use std::fs::remove_file;
+    use std::fs::write;
+    use std::process::id;
+    use std::time::Duration;
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
 
     #[test]
     fn records_command_returns_budget_without_changing_report_schema() -> eyre::Result<()> {
         let suffix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "teamy-codex-budget-fixture-{}-{suffix}.json",
-            std::process::id()
-        ));
-        std::fs::write(
+        let path = temp_dir().join(format!("teamy-codex-budget-fixture-{}-{suffix}.json", id()));
+        write(
             &path,
             r#"{"schema_version":1,"accounting":"response-delta","provenance":"synthetic fixture","coverage":"empty fixture","records":[]}"#,
         )?;
@@ -74,7 +80,7 @@ mod budget_tests {
             group_by: Vec::new(),
         }
         .invoke();
-        std::fs::remove_file(&path)?;
+        remove_file(&path)?;
         assert_eq!(
             result?.elapsed_duration_warn_threshold,
             Some(Duration::from_millis(5200))

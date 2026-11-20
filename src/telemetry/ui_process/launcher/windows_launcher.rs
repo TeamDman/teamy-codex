@@ -1,66 +1,33 @@
 //! Windows launcher with non-inheritable anonymous pipes and verified-parent duplication.
-use super::ChildConsole;
-use super::ExitStatus;
-use super::OsString;
-use super::Path;
-use super::Spawned;
-use super::io;
+mod windows_ui_child_bootstrap;
+mod windows_ui_child_process;
+
+use super::super::child_channel::creation_time;
+use super::LaunchedUiChild;
+use super::UiChildConsole;
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io;
+use std::iter::repeat_n;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::io::OwnedHandle;
-use std::os::windows::process::ExitStatusExt;
+use std::path::Path;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Foundation::WAIT_OBJECT_0;
-use windows::Win32::Foundation::WAIT_TIMEOUT;
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::System::Threading::CreateProcessW;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::System::Threading::GetExitCodeProcess;
 use windows::Win32::System::Threading::PROCESS_INFORMATION;
 use windows::Win32::System::Threading::STARTUPINFOW;
-use windows::Win32::System::Threading::TerminateProcess;
-use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::PCWSTR;
 use windows::core::PWSTR;
-
-#[derive(Debug)]
-pub(in crate::telemetry::ui_process) struct Process {
-    handle: OwnedHandle,
-}
-impl Process {
-    fn raw(&self) -> HANDLE {
-        HANDLE(self.handle.as_raw_handle())
-    }
-    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        // SAFETY: The process handle is owned and remains valid for the call.
-        match unsafe { WaitForSingleObject(self.raw(), 0) } {
-            WAIT_TIMEOUT => Ok(None),
-            WAIT_OBJECT_0 => {
-                let mut code = 0u32;
-                // SAFETY: code is writable and the process handle is valid.
-                unsafe { GetExitCodeProcess(self.raw(), &raw mut code) }
-                    .map_err(io::Error::other)?;
-                Ok(Some(ExitStatus::from_raw(code)))
-            }
-            _ => Err(io::Error::last_os_error()),
-        }
-    }
-    pub fn kill(&mut self) -> io::Result<()> {
-        // SAFETY: This handle refers only to the child this launcher created.
-        unsafe { TerminateProcess(self.raw(), 1) }.map_err(io::Error::other)
-    }
-}
-
-/// Parent copies of child ends are held only until Ready or child exit.
-#[derive(Debug)]
-pub(in crate::telemetry::ui_process) struct Bootstrap {
-    _input: OwnedHandle,
-    _output: OwnedHandle,
-}
+pub(in crate::telemetry::ui_process) use windows_ui_child_bootstrap::WindowsUiChildBootstrap as UiChildBootstrap;
+pub(in crate::telemetry::ui_process) use windows_ui_child_process::WindowsUiChildProcess as UiChildProcess;
 
 fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
@@ -73,7 +40,7 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     Ok((read, write))
 }
 
-fn quote(value: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
+fn quote(value: &OsStr) -> io::Result<Vec<u16>> {
     let mut result = vec![u16::from(b'"')];
     let mut slashes = 0usize;
     for unit in value.encode_wide() {
@@ -92,11 +59,11 @@ fn quote(value: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
         } else {
             slashes
         };
-        result.extend(std::iter::repeat_n(u16::from(b'\\'), count));
+        result.extend(repeat_n(u16::from(b'\\'), count));
         result.push(unit);
         slashes = 0;
     }
-    result.extend(std::iter::repeat_n(u16::from(b'\\'), slashes * 2));
+    result.extend(repeat_n(u16::from(b'\\'), slashes * 2));
     result.push(u16::from(b'"'));
     Ok(result)
 }
@@ -104,15 +71,15 @@ fn quote(value: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
 pub(in crate::telemetry::ui_process) fn spawn(
     program: &Path,
     args: &[OsString],
-    console: ChildConsole,
-) -> io::Result<Spawned> {
+    console: UiChildConsole,
+) -> io::Result<LaunchedUiChild> {
     let (child_input, parent_input) = pipe()?;
     let (parent_output, child_output) = pipe()?;
     // SAFETY: This function only reads the current process identifier.
     let parent = unsafe { GetCurrentProcessId() };
     // SAFETY: This function obtains the current process pseudo-handle.
     let current = unsafe { GetCurrentProcess() };
-    let creation = crate::telemetry::ui_process::child_channel::creation_time(current)?;
+    let creation = creation_time(current)?;
     let bootstrap = [
         OsString::from("--teamy-ui-ipc"),
         OsString::from(parent.to_string()),
@@ -140,8 +107,8 @@ pub(in crate::telemetry::ui_process) fn spawn(
     };
     let mut info = PROCESS_INFORMATION::default();
     let flags = match console {
-        ChildConsole::Hidden => CREATE_NO_WINDOW,
-        ChildConsole::NewConsole => CREATE_NEW_CONSOLE,
+        UiChildConsole::Hidden => CREATE_NO_WINDOW,
+        UiChildConsole::NewConsole => CREATE_NEW_CONSOLE,
     };
     // SAFETY: The executable, mutable command line and structures remain live; FALSE forbids all handle inheritance.
     unsafe {
@@ -164,11 +131,11 @@ pub(in crate::telemetry::ui_process) fn spawn(
     // SAFETY: Ownership of the separate thread handle is transferred once.
     let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread.0) };
     drop(thread);
-    Ok(Spawned {
-        process: Process { handle: process },
-        input: Box::new(std::fs::File::from(parent_input)),
-        output: Box::new(std::fs::File::from(parent_output)),
-        bootstrap: Some(Bootstrap {
+    Ok(LaunchedUiChild {
+        process: windows_ui_child_process::WindowsUiChildProcess { handle: process },
+        input: Box::new(File::from(parent_input)),
+        output: Box::new(File::from(parent_output)),
+        bootstrap: Some(windows_ui_child_bootstrap::WindowsUiChildBootstrap {
             _input: child_input,
             _output: child_output,
         }),

@@ -1,25 +1,7 @@
 use super::CodexEvent;
+use super::ToolCallCorrelation;
+use super::ToolCallRow;
 use std::collections::BTreeMap;
-
-/// Confidence is explicit when the producer instance was not identified.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Correlation {
-    Exact,
-    SourceUnknown,
-    MissingIdentity,
-    Ambiguous,
-    Unmatched,
-    OtherEvent,
-}
-
-/// Indices refer to the original records, which remain available unmodified.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ToolCallRow {
-    pub decision: Option<usize>,
-    pub result: Option<usize>,
-    pub other: Option<usize>,
-    pub correlation: Correlation,
-}
 
 /// Pair one decision with one result only when their session and call IDs match.
 /// Duplicate decisions or results remain separate; no event is silently discarded.
@@ -36,7 +18,7 @@ pub fn correlate(events: &[CodexEvent]) -> Vec<ToolCallRow> {
                 decision: None,
                 result: None,
                 other: Some(index),
-                correlation: Correlation::OtherEvent,
+                correlation: ToolCallCorrelation::OtherEvent,
             });
             continue;
         }
@@ -44,7 +26,11 @@ pub fn correlate(events: &[CodexEvent]) -> Vec<ToolCallRow> {
             event.session.as_ref().filter(|s| !s.is_empty()),
             event.call_id.as_ref().filter(|s| !s.is_empty()),
         ) else {
-            rows.push(single(index, decision, Correlation::MissingIdentity));
+            rows.push(single(
+                index,
+                decision,
+                ToolCallCorrelation::MissingIdentity,
+            ));
             continue;
         };
         let source = event
@@ -68,16 +54,16 @@ pub fn correlate(events: &[CodexEvent]) -> Vec<ToolCallRow> {
                 result: Some(results[0]),
                 other: None,
                 correlation: if source.is_some() {
-                    Correlation::Exact
+                    ToolCallCorrelation::Exact
                 } else {
-                    Correlation::SourceUnknown
+                    ToolCallCorrelation::SourceUnknown
                 },
             });
         } else {
             let correlation = if decisions.len() > 1 || results.len() > 1 {
-                Correlation::Ambiguous
+                ToolCallCorrelation::Ambiguous
             } else {
-                Correlation::Unmatched
+                ToolCallCorrelation::Unmatched
             };
             rows.extend(
                 decisions
@@ -102,7 +88,7 @@ pub fn correlate(events: &[CodexEvent]) -> Vec<ToolCallRow> {
     rows
 }
 
-fn single(index: usize, decision: bool, correlation: Correlation) -> ToolCallRow {
+fn single(index: usize, decision: bool, correlation: ToolCallCorrelation) -> ToolCallRow {
     ToolCallRow {
         decision: decision.then_some(index),
         result: (!decision).then_some(index),

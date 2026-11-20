@@ -2,13 +2,19 @@
 #[path = "../tests/support/synthetic_otel.rs"]
 mod synthetic_otel;
 
-use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+#[cfg(not(test))]
+use std::env;
+use std::io::Read;
+use std::io::Write;
+use std::io::{self};
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
+use std::net::TcpStream;
 use std::time::Duration;
 
 #[cfg(not(test))]
 fn main() -> io::Result<()> {
-    let mut args = std::env::args().skip(1);
+    let mut args = env::args().skip(1);
     let port = args
         .next()
         .and_then(|value| value.parse::<u16>().ok())

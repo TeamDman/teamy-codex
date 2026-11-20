@@ -1,9 +1,11 @@
 use super::WebhookSubscription;
-use chrono::{DateTime, Utc};
-use eyre::{Result, eyre};
-use facet::Facet;
-use reqwest::Url;
-use std::fs::{self, OpenOptions};
+use super::stored_subscription::StoredSubscription;
+use chrono::DateTime;
+use chrono::Utc;
+use eyre::Result;
+use eyre::eyre;
+use std::fs::OpenOptions;
+use std::fs::{self};
 use std::io::Write;
 use std::path::PathBuf;
 use tokio::sync::watch;
@@ -13,15 +15,6 @@ pub(super) struct SubscriptionStore {
     path: PathBuf,
     removal: watch::Sender<()>,
     pub current: Option<(WebhookSubscription, DateTime<Utc>)>,
-}
-
-#[derive(Facet)]
-struct StoredSubscription {
-    id: String,
-    url: String,
-    secret: String,
-    previous: Option<(String, i64)>,
-    expires: i64,
 }
 
 impl SubscriptionStore {
@@ -61,13 +54,9 @@ impl SubscriptionStore {
     }
 
     pub fn replace(&mut self, next: Option<(WebhookSubscription, DateTime<Utc>)>) -> Result<()> {
-        let record = next.as_ref().map(|(sub, expires)| StoredSubscription {
-            id: sub.id.clone(),
-            url: sub.url.to_string(),
-            secret: sub.encoded_secret(),
-            previous: sub.previous_secret(),
-            expires: expires.timestamp_millis(),
-        });
+        let record = next
+            .as_ref()
+            .map(|(sub, expires)| StoredSubscription::encode(sub, *expires));
         let bytes = facet_json::to_string(&record)
             .map_err(|_error| eyre!("could not encode subscription state"))?;
         let temp = self.path.with_extension(format!("{}.tmp", Uuid::new_v4()));
@@ -94,18 +83,5 @@ impl SubscriptionStore {
         }
         self.current = next;
         Ok(())
-    }
-}
-
-impl StoredSubscription {
-    fn decode(self) -> Result<(WebhookSubscription, DateTime<Utc>)> {
-        let expires = DateTime::from_timestamp_millis(self.expires)
-            .ok_or_else(|| eyre!("invalid subscription expiration"))?;
-        let url = Url::parse(&self.url).map_err(|_error| eyre!("invalid stored callback URL"))?;
-        let mut sub = WebhookSubscription::new(self.id, url, &self.secret)?;
-        if let Some((secret, until)) = self.previous {
-            sub = sub.with_previous_secret(&secret, until)?;
-        }
-        Ok((sub, expires))
     }
 }

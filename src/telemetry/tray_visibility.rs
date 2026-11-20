@@ -1,11 +1,12 @@
 //! Show requests are complete only after the current child confirms it is responsive.
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 
 pub const SHOW_PROBE_KIND: u16 = 1;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default)]
-pub struct Visibility {
+pub struct TrayVisibility {
     desired: bool,
     request: u64,
     probe: Option<(u64, u64)>,
@@ -14,7 +15,7 @@ pub struct Visibility {
     since: Option<Instant>,
 }
 
-impl Visibility {
+impl TrayVisibility {
     pub fn show(&mut self, now: Instant) {
         if !self.stopped {
             self.desired = true;
@@ -96,7 +97,7 @@ mod tests {
     #[test]
     fn show_during_close_survives_disconnect_and_stale_eof() {
         let now = Instant::now();
-        let mut ui = Visibility::default();
+        let mut ui = TrayVisibility::default();
         ui.show(now);
         let first = ui.probe_needed().unwrap();
         ui.probe_sent(4, first);
@@ -115,7 +116,7 @@ mod tests {
     #[test]
     fn repeated_show_needs_latest_confirmation_and_hide_or_exit_cancels() {
         let now = Instant::now();
-        let mut ui = Visibility::default();
+        let mut ui = TrayVisibility::default();
         ui.show(now);
         let first = ui.probe_needed().unwrap();
         ui.probe_sent(1, first);
@@ -136,11 +137,13 @@ mod tests {
     #[test]
     fn unresponsive_child_gets_a_bounded_probe_deadline() {
         let now = Instant::now();
-        let mut ui = Visibility::default();
+        let mut ui = TrayVisibility::default();
         ui.show(now);
         assert!(ui.timed_out(now + PROBE_TIMEOUT)); // Even a full queue cannot stall forever.
         ui.probe_sent(9, ui.probe_needed().unwrap());
-        assert!(!ui.timed_out(now + PROBE_TIMEOUT - Duration::from_millis(1)));
+        assert!(
+            !ui.timed_out(now + (PROBE_TIMEOUT.checked_sub(Duration::from_millis(1)).unwrap()))
+        );
         assert!(ui.timed_out(now + PROBE_TIMEOUT));
         ui.disconnected(9);
         assert!(ui.wants_child());
@@ -151,7 +154,7 @@ mod tests {
     #[test]
     fn each_show_allows_only_one_spawn_and_exit_disables_it() {
         let now = Instant::now();
-        let mut ui = Visibility::default();
+        let mut ui = TrayVisibility::default();
         ui.show(now);
         assert!(ui.claim_spawn());
         assert!(!ui.claim_spawn());

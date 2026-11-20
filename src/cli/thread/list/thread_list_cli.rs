@@ -1,11 +1,16 @@
+use crate::active_threads::ActiveThreadsArchiveFilter;
+use crate::active_threads::ActiveThreadsRequest;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::output::CliOutput;
+use crate::codex_app_server_process::observe_threads;
 use crate::codex_state::list_threads;
 use crate::codex_state::resolve_codex_home;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
-use teamy_cancellation::CancellationToken;
+use std::time::Duration;
+use teamy_cancellation::CancellationScope;
+use tokio::task::spawn_blocking;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 #[expect(
@@ -60,9 +65,8 @@ impl ThreadListArgs {
     pub async fn invoke(
         self,
         global_args: &GlobalArgs,
-        cancellation_token: CancellationToken,
+        cancellation: CancellationScope,
     ) -> eyre::Result<CliOutput> {
-        cancellation_token.bail_if_cancelled()?;
         if self.limit == Some(0) {
             eyre::bail!("--limit must be greater than zero");
         }
@@ -71,25 +75,25 @@ impl ThreadListArgs {
         }
         if self.active || self.observe {
             let home = global_args.codex_home.clone();
-            let request = crate::active_threads::ActiveThreadsRequest {
+            let request = ActiveThreadsRequest {
                 active_only: self.active,
                 limit: self.limit,
                 isolated: self.isolated,
                 archive_filter: if self.all {
-                    crate::active_threads::ArchiveFilter::All
+                    ActiveThreadsArchiveFilter::All
                 } else if self.archived {
-                    crate::active_threads::ArchiveFilter::Archived
+                    ActiveThreadsArchiveFilter::Archived
                 } else {
-                    crate::active_threads::ArchiveFilter::NonArchived
+                    ActiveThreadsArchiveFilter::NonArchived
                 },
             };
-            let result = tokio::task::spawn_blocking(move || {
-                crate::codex_app_server_process::observe_threads(
+            let result = spawn_blocking(move || {
+                observe_threads(
                     self.codex_bin.as_deref(),
                     home.as_deref(),
                     self.socket.as_deref(),
                     request,
-                    &cancellation_token,
+                    &cancellation,
                 )
             })
             .await??;
@@ -100,7 +104,7 @@ impl ThreadListArgs {
         }
         // Query/rollout read and rendering: setup plus 10 ms per requested row.
         let threshold = Some(
-            std::time::Duration::from_secs(2).saturating_add(std::time::Duration::from_millis(
+            Duration::from_secs(2).saturating_add(Duration::from_millis(
                 u64::try_from(self.limit.unwrap_or(50))
                     .unwrap_or(u64::MAX)
                     .saturating_mul(10),

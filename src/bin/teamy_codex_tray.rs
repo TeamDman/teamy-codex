@@ -1,8 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+use teamy_codex::telemetry::tray_app;
 fn main() -> eyre::Result<()> {
-    teamy_codex::telemetry::tray_app::main()
+    tray_app::main()
 }
 
 #[cfg(not(windows))]

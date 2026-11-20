@@ -1,24 +1,51 @@
 //! Console-only child. Standard streams are not used for its terminal.
-use super::terminal_foundation::{InlineTerminal, print_above};
-use super::terminal_navigation::{Navigation, Screen};
-use super::terminal_view::{DetailCache, detail_cache, detail_update, event_summary};
+use super::terminal_foundation::InlineTerminal;
+use super::terminal_foundation::print_above;
+use super::terminal_navigation::Navigation;
+use super::terminal_navigation::Screen;
+use super::terminal_view::DetailCache;
+use super::terminal_view::detail_cache;
+use super::terminal_view::detail_update;
+use super::terminal_view::event_summary;
 use super::tray_visibility::SHOW_PROBE_KIND;
-use super::ui_process::{Message, connect_child, read_next, write_message};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use eyre::{Context, ContextCompat, Result, bail};
+use super::ui_process::Message;
+use super::ui_process::connect_child;
+use super::ui_process::read_next;
+use super::ui_process::write_message;
+use crossterm::event::Event;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEventKind;
+use crossterm::event::KeyModifiers;
+use crossterm::event::{self};
+use eyre::Context;
+use eyre::ContextCompat;
+use eyre::Result;
+use eyre::bail;
+use ratatui::Terminal;
+use ratatui::backend::Backend;
 use ratatui::widgets::Paragraph;
-use ratatui::{Terminal, backend::Backend};
+use std::env::args_os;
+use std::error::Error;
+use std::ffi::OsString;
+use std::fs::File;
 use std::fs::OpenOptions;
-use std::io::{self, BufWriter, IsTerminal, Read};
+use std::io::BufWriter;
+use std::io::IsTerminal;
+use std::io::Read;
+use std::io::{self};
+use std::str::from_utf8;
 use std::sync::mpsc;
+use std::thread::Builder;
 use std::time::Duration;
-use teamy_tracing::telemetry::{RecordStore, StoreStats, TelemetryRecord};
+use teamy_tracing::telemetry::RecordStore;
+use teamy_tracing::telemetry::StoreStats;
+use teamy_tracing::telemetry::TelemetryRecord;
 
 fn start_reader(
     mut input: Box<dyn Read + Send>,
 ) -> io::Result<mpsc::Receiver<io::Result<Option<Message>>>> {
     let (sender, receiver) = mpsc::sync_channel(8);
-    let _reader = std::thread::Builder::new()
+    let _reader = Builder::new()
         .name("ui-owner-reader".into())
         .spawn(move || {
             loop {
@@ -40,7 +67,7 @@ fn show_confirmation(generation: u64, payload: Vec<u8>) -> Message {
     }
 }
 
-fn open_console() -> Result<(std::fs::File, std::fs::File)> {
+fn open_console() -> Result<(File, File)> {
     let input = OpenOptions::new().read(true).write(true).open("CONIN$")?;
     let output = OpenOptions::new().read(true).write(true).open("CONOUT$")?;
     if !input.is_terminal() || !output.is_terminal() {
@@ -49,7 +76,7 @@ fn open_console() -> Result<(std::fs::File, std::fs::File)> {
     Ok((input, output))
 }
 
-fn receiver_address(args: &[std::ffi::OsString]) -> Result<String> {
+fn receiver_address(args: &[OsString]) -> Result<String> {
     Ok(args
         .first()
         .and_then(|arg| arg.to_str())
@@ -63,13 +90,13 @@ fn present<B: Backend>(
     payload: &[u8],
 ) -> Result<()>
 where
-    B::Error: std::error::Error + Send + Sync + 'static,
+    B::Error: Error + Send + Sync + 'static,
 {
     let (kind, data) = payload.split_first().context("empty UI record")?;
-    let text = std::str::from_utf8(data).wrap_err("UI record is not UTF-8")?;
+    let text = from_utf8(data).wrap_err("UI record is not UTF-8")?;
     match *kind {
         b'E' => {
-            let record: TelemetryRecord = owned_facet_json::from_str(text)
+            let record: TelemetryRecord = facet_json::from_str(text)
                 .map_err(|error| eyre::eyre!("decode UI event: {error}"))?;
             print_above(terminal, &event_summary(&record))?;
             if !records.push(record) {
@@ -77,7 +104,9 @@ where
             }
         }
         b'L' | b'S' => print_above(terminal, text)?,
-        _ => bail!("unknown UI record kind"),
+        _ => {
+            bail!("unknown UI record kind");
+        }
     }
     Backend::flush(terminal.backend_mut())?;
     Ok(())
@@ -165,7 +194,7 @@ fn handle_key(key: event::KeyEvent, nav: &mut Navigation, stats: StoreStats) -> 
 /// # Errors
 /// Returns an error for bootstrap, protocol, terminal or output failures.
 pub fn main() -> Result<()> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let args = args_os().skip(1).collect::<Vec<_>>();
     let address = receiver_address(&args)?;
     let (mut input, mut output) = connect_child(&args)?;
     let Some(Message::Hello { generation }) = read_next(&mut input)? else {
@@ -214,7 +243,9 @@ pub fn main() -> Result<()> {
                 Ok(Ok(Some(Message::Close { generation: id }))) if id == generation => break 'ui,
                 Ok(Ok(None)) | Err(mpsc::TryRecvError::Disconnected) => break 'ui,
                 Ok(Err(error)) => return Err(error.into()),
-                Ok(Ok(Some(_))) => bail!("invalid or stale UI message"),
+                Ok(Ok(Some(_))) => {
+                    bail!("invalid or stale UI message");
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
@@ -270,8 +301,11 @@ mod tests {
     use crate::telemetry::tray_owner::retain_event;
     use crate::telemetry::ui_process::History;
     use crossterm::event::KeyEvent;
-    use ratatui::{TerminalOptions, Viewport, backend::TestBackend};
-    use teamy_tracing::telemetry::{Attribute, TelemetryValue};
+    use ratatui::TerminalOptions;
+    use ratatui::Viewport;
+    use ratatui::backend::TestBackend;
+    use teamy_tracing::telemetry::Attribute;
+    use teamy_tracing::telemetry::TelemetryValue;
 
     #[test]
     fn synthetic_child_presents_escaped_log_and_inspectable_event() {

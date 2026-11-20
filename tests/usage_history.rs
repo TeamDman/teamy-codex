@@ -1,8 +1,15 @@
-use std::path::{Path, PathBuf};
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use teamy_codex::usage::history::{HistoryReport, query_history};
-use teamy_codex::usage::{UsageGroup, UsageQuery};
+use std::process::{self};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use teamy_codex::usage::UsageGroup;
+use teamy_codex::usage::UsageQuery;
+use teamy_codex::usage::history::HistoryReport;
+use teamy_codex::usage::history::query_history;
 
 const THREAD: &str = "11111111-1111-4111-8111-111111111111";
 const SEGMENT: &str = "22222222-2222-4222-8222-222222222222";
@@ -10,13 +17,13 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
+        let path = env::temp_dir().join(format!(
             "teamy-history-{}-{}",
-            std::process::id(),
+            process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&path).unwrap();
-        std::fs::create_dir(path.join("sessions")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::create_dir(path.join("sessions")).unwrap();
         Self(path)
     }
     fn file(&self, id: &str, data: &str) -> PathBuf {
@@ -24,7 +31,7 @@ impl Fixture {
             .0
             .join("sessions")
             .join(format!("rollout-2026-10-07T00-00-00-{id}.jsonl"));
-        std::fs::write(&path, data).unwrap();
+        fs::write(&path, data).unwrap();
         path
     }
     fn db(&self, path: &Path, counter: i64) {
@@ -42,7 +49,7 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        fs::remove_dir_all(&self.0).unwrap();
     }
 }
 fn line(kind: &str, time: &str, payload: &str) -> String {
@@ -232,7 +239,7 @@ fn missing_base_and_out_of_storage_path_are_reported_without_reading_arbitrary_f
     );
     assert_eq!(report.reconciliation[0].database_minus_recorded, 80);
     let outside = fixture.0.join("outside.jsonl");
-    std::fs::write(&outside, "PRIVATE_OUTSIDE_CONTENT").unwrap();
+    fs::write(&outside, "PRIVATE_OUTSIDE_CONTENT").unwrap();
     let db = rusqlite::Connection::open(fixture.0.join("state_5.sqlite")).unwrap();
     db.execute(
         "UPDATE threads SET rollout_path=?1",
@@ -318,7 +325,7 @@ fn conflicting_replay_attribution_becomes_unknown_and_conflicting_usage_fails() 
     assert_eq!(report.attribution_conflicts, 1);
     assert_eq!(report.usage.unknown_model_responses, 1);
     assert_eq!(report.usage.totals.total_tokens, 10);
-    std::fs::write(&path, data + &response("r", 11, "2026-10-07T00:03:00Z")).unwrap();
+    fs::write(&path, data + &response("r", 11, "2026-10-07T00:03:00Z")).unwrap();
     assert!(
         query_history(&fixture.0, &query())
             .unwrap_err()
@@ -340,7 +347,7 @@ fn oversized_lines_are_streamed_past_and_private_header_errors_are_sanitized() {
     let report = query_history(&fixture.0, &query()).unwrap();
     assert_eq!(report.sources[0].oversized_lines, 1);
     assert_eq!(report.usage.totals.total_tokens, 10);
-    std::fs::write(
+    fs::write(
         &path,
         r#"{"type":"session_meta","payload":"PRIVATE_HEADER_SECRET"}"#,
     )

@@ -1,14 +1,18 @@
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::output::CliOutput;
-use crate::codex_app_server_process::{ThreadTarget, run_turn_owned};
-use crate::codex_app_server_stdio::TurnOutcome;
+use crate::codex_app_server_process::AppServerThreadTarget;
+use crate::codex_app_server_process::run_turn_owned;
+use crate::codex_app_server_stdio::AppServerTurnOutcome;
 use arbitrary::Arbitrary;
-use eyre::{Context, ContextCompat, ensure};
+use eyre::Context;
+use eyre::ContextCompat;
+use eyre::ensure;
 use facet::Facet;
 use figue as args;
 use std::path::Path;
 use std::process::Command;
-use teamy_cancellation::CancellationToken;
+use teamy_cancellation::CancellationScope;
+use tokio::task::spawn_blocking;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct AppServerThreadStartArgs {
@@ -33,16 +37,14 @@ impl AppServerThreadStartArgs {
     pub async fn invoke(
         self,
         global_args: &GlobalArgs,
-        cancellation_token: CancellationToken,
+        cancellation: CancellationScope,
     ) -> eyre::Result<CliOutput> {
         let mut command = Command::new(self.codex_bin.as_deref().unwrap_or("codex"));
         command.args(["app-server", "--stdio"]);
         if let Some(codex_home) = global_args.codex_home.as_deref() {
             command.env("CODEX_HOME", codex_home);
         }
-        let outcome = self
-            .invoke_with_command(command, cancellation_token)
-            .await?;
+        let outcome = self.invoke_with_command(command, cancellation).await?;
         // A model turn is open-ended and can involve user-driven work or cancellation.
         Ok(CliOutput::facet(outcome, None))
     }
@@ -50,17 +52,16 @@ impl AppServerThreadStartArgs {
     async fn invoke_with_command(
         self,
         mut command: Command,
-        cancellation_token: CancellationToken,
-    ) -> eyre::Result<TurnOutcome> {
-        cancellation_token.bail_if_cancelled()?;
+        cancellation: CancellationScope,
+    ) -> eyre::Result<AppServerTurnOutcome> {
         let cwd = canonicalize_cwd(&self.cwd)?;
-        let worker_token = cancellation_token.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let worker_cancellation = cancellation.clone();
+        let outcome = spawn_blocking(move || {
             run_turn_owned(
                 &mut command,
-                ThreadTarget::Start { cwd },
+                AppServerThreadTarget::Start { cwd },
                 self.prompt,
-                &worker_token,
+                &worker_cancellation,
             )
         })
         .await
@@ -86,10 +87,11 @@ fn canonicalize_cwd(input: &str) -> eyre::Result<String> {
 #[cfg(test)]
 mod cwd_tests {
     use super::canonicalize_cwd;
+    use std::env::current_exe;
 
     #[test]
     fn rejects_a_file_as_working_directory() {
-        let file = std::env::current_exe().unwrap();
+        let file = current_exe().unwrap();
         let error = canonicalize_cwd(file.to_str().unwrap()).unwrap_err();
         assert!(error.to_string().contains("is not a directory"));
     }
@@ -98,13 +100,14 @@ mod cwd_tests {
 #[cfg(all(test, windows))]
 mod tests {
     use super::AppServerThreadStartArgs;
-    use crate::codex_app_server_stdio::TurnFinalStatus;
+    use crate::codex_app_server_stdio::AppServerTurnFinalStatus;
+    use std::env::current_dir;
     use std::process::Command;
     use teamy_cancellation::CancellationToken;
 
     #[tokio::test]
     async fn start_command_sends_canonical_cwd_for_dot() {
-        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let cwd = current_dir().unwrap().canonicalize().unwrap();
         let args = AppServerThreadStartArgs {
             cwd: ".".to_owned(),
             prompt: "Describe this fixture".to_owned(),
@@ -130,12 +133,12 @@ mod tests {
              [Console]::Out.WriteLine('{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr_cli\",\"turn\":{\"id\":\"turn_cli\",\"status\":\"completed\"}}}'); \
              [Console]::In.ReadToEnd() | Out-Null",
         ]);
-        let outcome = args
-            .invoke_with_command(command, CancellationToken::new())
+        let outcome = CancellationToken::new()
+            .with_async_scope(|cancellation| args.invoke_with_command(command, cancellation))
             .await
             .unwrap();
         assert_eq!(outcome.thread_id, "thr_cli");
-        assert_eq!(outcome.status, TurnFinalStatus::Completed);
+        assert_eq!(outcome.status, AppServerTurnFinalStatus::Completed);
         assert_eq!(outcome.requests_declined, 1);
         let rendered = facet_json::to_string(&outcome).unwrap();
         assert!(rendered.contains("\"status\":\"completed\""));

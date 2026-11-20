@@ -1,33 +1,43 @@
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use teamy_codex::usage::records::{
-    UsageExport, UsageRecord, UsageReport, UsageTokens, query_usage_records,
-};
-use teamy_codex::usage::snapshots::{SnapshotReport, query_snapshots};
-use teamy_codex::usage::{UsageGroup, UsageQuery};
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Output;
+use std::process::{self};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use teamy_codex::usage::UsageGroup;
+use teamy_codex::usage::UsageQuery;
+use teamy_codex::usage::records::UsageExport;
+use teamy_codex::usage::records::UsageRecord;
+use teamy_codex::usage::records::UsageReport;
+use teamy_codex::usage::records::UsageTokens;
+use teamy_codex::usage::records::query_usage_records;
+use teamy_codex::usage::snapshots::SnapshotReport;
+use teamy_codex::usage::snapshots::query_snapshots;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
+        let path = env::temp_dir().join(format!(
             "teamy-codex-usage-{}-{}",
-            std::process::id(),
+            process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&path).unwrap();
+        fs::create_dir(&path).unwrap();
         Self(path)
     }
     fn export(&self, export: &UsageExport) -> PathBuf {
         let path = self.0.join("usage.json");
-        std::fs::write(&path, facet_json::to_string(export).unwrap()).unwrap();
+        fs::write(&path, facet_json::to_string(export).unwrap()).unwrap();
         path
     }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        fs::remove_dir_all(&self.0).unwrap();
     }
 }
 fn tokens(input: i64, output: i64) -> UsageTokens {
@@ -256,7 +266,7 @@ fn subprocess_snapshots_are_read_only_and_never_allocate_latest_model() {
         INSERT INTO threads VALUES('sfm', 4953496943, 'latest-only', 'medium', 0);
         INSERT INTO threads VALUES('other', 7, NULL, NULL, 1);").unwrap();
     drop(connection);
-    let before = std::fs::read(&db).unwrap();
+    let before = fs::read(&db).unwrap();
     let result = cli(&[
         "--output-format",
         "json",
@@ -276,7 +286,7 @@ fn subprocess_snapshots_are_read_only_and_never_allocate_latest_model() {
     assert_eq!(report.snapshots.len(), 1);
     assert_eq!(report.snapshots[0].cumulative_tokens, 4_953_496_943);
     assert!(report.historical_attribution.starts_with("unavailable"));
-    assert_eq!(std::fs::read(&db).unwrap(), before);
+    assert_eq!(fs::read(&db).unwrap(), before);
     for args in [
         vec!["--model", "latest-only"],
         vec!["--since", "2026-10-07T00:00:00Z"],
@@ -310,7 +320,7 @@ fn missing_database_is_not_created_and_raw_sessions_are_rejected() {
         .expect_err("missing snapshot database must fail");
     assert!(!fixture.0.join("state_5.sqlite").exists());
     let input = fixture.0.join("raw.json");
-    std::fs::write(
+    fs::write(
         &input,
         r#"{"type":"event_msg","payload":{"type":"token_count"}}"#,
     )

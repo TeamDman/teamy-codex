@@ -1,13 +1,10 @@
-use super::{DeliveryPhase, JobId, JobPhase};
+use super::DeliveryPhase;
+use super::JobId;
+use super::JobPhase;
 use facet::Facet;
-use serde::{Deserialize, Serialize};
 
 /// Status and elapsed milliseconds for the same job. Timestamps are relative to submission.
-#[expect(
-    clippy::unsafe_derive_deserialize,
-    reason = "The generated Facet implementation uses unsafe internally, and deserialization validates the wire fields"
-)]
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Facet, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Facet, PartialEq)]
 pub struct JobStatus {
     pub id: JobId,
     pub phase: JobPhase,

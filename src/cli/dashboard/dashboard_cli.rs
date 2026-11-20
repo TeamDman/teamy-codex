@@ -1,15 +1,31 @@
-use crate::active_threads::{ActiveThreadsReport, ActiveThreadsRequest, clean_text};
+use super::dashboard_terminal_guard::DashboardTerminalGuard;
+use super::dashboard_worker_guard::DashboardWorkerGuard;
+use crate::active_threads::ActiveThreadsArchiveFilter;
+use crate::active_threads::ActiveThreadsReport;
+use crate::active_threads::ActiveThreadsRequest;
+use crate::active_threads::clean_text;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::output::CliOutput;
 use crate::codex_app_server_process::observe_threads;
 use arbitrary::Arbitrary;
-use crossterm::{cursor, event, execute, terminal};
+use crossterm::cursor;
+use crossterm::event;
+use crossterm::execute;
+use crossterm::terminal;
 use eyre::bail;
 use facet::Facet;
 use figue as args;
-use std::io::{IsTerminal, Write};
-use std::time::{Duration, Instant};
+use std::io::IsTerminal;
+use std::io::Write;
+use std::io::stdin;
+use std::io::stdout;
+use std::time::Duration;
+use std::time::Instant;
+use teamy_cancellation::CancellationScope;
 use teamy_cancellation::CancellationToken;
+use tokio::task::JoinHandle;
+use tokio::task::spawn_blocking;
+use tokio::time::sleep;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct DashboardArgs {
@@ -39,33 +55,13 @@ pub struct DashboardArgs {
     pub once: bool,
 }
 
-struct TerminalGuard;
-
-struct WorkerGuard(CancellationToken);
-impl Drop for WorkerGuard {
-    fn drop(&mut self) {
-        self.0.request_cancel("dashboard observer closed");
-    }
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let _ = terminal::disable_raw_mode();
-        let _ = execute!(
-            std::io::stdout(),
-            cursor::Show,
-            terminal::LeaveAlternateScreen
-        );
-    }
-}
-
 impl DashboardArgs {
     /// # Errors
     /// Returns an error for invalid options, terminal failures, or cancellation.
     pub async fn invoke(
         self,
         global: &GlobalArgs,
-        cancellation: CancellationToken,
+        cancellation: CancellationScope,
     ) -> eyre::Result<CliOutput> {
         let refresh = self.refresh_seconds.unwrap_or(3);
         if !(1..=3600).contains(&refresh) {
@@ -74,18 +70,18 @@ impl DashboardArgs {
         if self.isolated && self.socket.is_some() {
             bail!("--socket conflicts with --isolated");
         }
-        if !self.once && (!std::io::stdout().is_terminal() || !std::io::stdin().is_terminal()) {
+        if !self.once && (!stdout().is_terminal() || !stdin().is_terminal()) {
             bail!("dashboard requires a terminal; use --once for a plain frame");
         }
-        let _guard = enter_terminal(self.once)?;
+        let _guard = DashboardTerminalGuard::enter(self.once)?;
         let worker_cancellation = CancellationToken::new();
-        let _worker_guard = WorkerGuard(worker_cancellation.clone());
+        let _worker_guard = DashboardWorkerGuard(worker_cancellation.clone());
         let mut task = None;
         let mut previous_frame = String::new();
         let mut report = None;
         let mut next_refresh = Instant::now();
         loop {
-            if cancellation.bail_if_cancelled().is_err() {
+            if cancellation.is_cancelled() {
                 break;
             }
             if task.is_none() && Instant::now() >= next_refresh {
@@ -96,22 +92,22 @@ impl DashboardArgs {
                     active_only: !self.show_all,
                     limit: Some(100),
                     isolated: self.isolated,
-                    archive_filter: crate::active_threads::ArchiveFilter::NonArchived,
+                    archive_filter: ActiveThreadsArchiveFilter::NonArchived,
                 };
                 let token = worker_cancellation.clone();
-                task = Some(tokio::task::spawn_blocking(move || {
-                    observe_threads(
-                        bin.as_deref(),
-                        home.as_deref(),
-                        socket.as_deref(),
-                        request,
-                        &token,
-                    )
+                task = Some(spawn_blocking(move || {
+                    token.with_scope(|cancellation| {
+                        observe_threads(
+                            bin.as_deref(),
+                            home.as_deref(),
+                            socket.as_deref(),
+                            request,
+                            &cancellation,
+                        )
+                    })
                 }));
             }
-            if task
-                .as_ref()
-                .is_some_and(tokio::task::JoinHandle::is_finished)
+            if task.as_ref().is_some_and(JoinHandle::is_finished)
                 && let Some(finished) = task.take()
             {
                 report = Some(finished.await??);
@@ -126,20 +122,20 @@ impl DashboardArgs {
             );
             if self.once {
                 if report.is_some() {
-                    std::io::stdout().write_all(frame.as_bytes())?;
+                    stdout().write_all(frame.as_bytes())?;
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                sleep(Duration::from_millis(100)).await;
                 continue;
             }
             if frame != previous_frame {
                 execute!(
-                    std::io::stdout(),
+                    stdout(),
                     cursor::MoveTo(0, 0),
                     terminal::Clear(terminal::ClearType::All)
                 )?;
-                std::io::stdout().write_all(frame.replace('\n', "\r\n").as_bytes())?;
-                std::io::stdout().flush()?;
+                stdout().write_all(frame.replace('\n', "\r\n").as_bytes())?;
+                stdout().flush()?;
                 previous_frame = frame;
             }
             if poll_quit()? {
@@ -153,20 +149,6 @@ impl DashboardArgs {
         }
         Ok(CliOutput::none(None))
     }
-}
-
-fn enter_terminal(once: bool) -> eyre::Result<Option<TerminalGuard>> {
-    if once {
-        return Ok(None);
-    }
-    terminal::enable_raw_mode()?;
-    let guard = TerminalGuard;
-    execute!(
-        std::io::stdout(),
-        terminal::EnterAlternateScreen,
-        cursor::Hide
-    )?;
-    Ok(Some(guard))
 }
 
 fn poll_quit() -> eyre::Result<bool> {

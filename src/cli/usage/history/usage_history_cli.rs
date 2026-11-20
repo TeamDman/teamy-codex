@@ -1,9 +1,13 @@
-use crate::cli::{global_args::GlobalArgs, output::CliOutput};
+use crate::cli::global_args::GlobalArgs;
+use crate::cli::output::CliOutput;
 use crate::codex_state::resolve_codex_home;
-use crate::usage::{UsageGroup, UsageQuery, history::query_history_cancellable};
+use crate::usage::UsageGroup;
+use crate::usage::UsageQuery;
+use crate::usage::history::query_history_cancellable;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct UsageHistoryArgs {
@@ -29,7 +33,7 @@ impl UsageHistoryArgs {
     pub fn invoke(
         self,
         global: &GlobalArgs,
-        cancellation: &teamy_cancellation::CancellationToken,
+        cancellation: &CancellationScope,
     ) -> eyre::Result<CliOutput> {
         let query = UsageQuery {
             threads: self.thread,

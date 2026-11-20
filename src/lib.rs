@@ -24,6 +24,10 @@ use crate::cli::Cli;
 use chrono::DateTime;
 use chrono::Local;
 use chrono::Utc;
+use std::env::args_os;
+use std::io::IsTerminal;
+use std::io::{self};
+use std::time::Instant;
 use teamy_cancellation::CtrlCHandler;
 
 fn version() -> String {
@@ -75,10 +79,11 @@ pub fn main() -> eyre::Result<()> {
     let cli: Cli = figue::Driver::new(
         figue::builder::<Cli>()
             .expect("schema should be valid")
-            .cli(move |cli| cli.args_os(std::env::args_os().skip(1)).strict())
+            .cli(move |cli| cli.args_os(args_os().skip(1)).strict())
             .help(move |help| {
                 help.version(version)
                     .include_implementation_source_file(true)
+                    .include_implementation_github_url("TeamDman/teamy-codex", env!("GIT_REVISION"))
             })
             .build(),
     )
@@ -91,7 +96,7 @@ pub fn main() -> eyre::Result<()> {
         .start_stop_after_duration_thread(cancellation_token.clone())?;
 
     #[cfg(feature = "telemetry")]
-    let terminal_capture = matches!(&cli.command, cli::Command::Telemetry(_))
+    let terminal_capture = matches!(&cli.command, cli::CliCommand::Telemetry(_))
         .then(telemetry::terminal_capture::TerminalCapture::install);
     #[cfg(feature = "telemetry")]
     logging_init::init_logging_with_capture(
@@ -103,36 +108,43 @@ pub fn main() -> eyre::Result<()> {
     logging_init::init_logging(&cli.global_args, cancellation_token.clone())?;
 
     let command_name = match &cli.command {
-        cli::Command::AppServer(_) => "app-server",
-        cli::Command::Backup(_) => "backup",
-        cli::Command::Chatgpt(_) => "chatgpt",
-        cli::Command::Thread(_) => "thread",
-        cli::Command::Usage(_) => "usage",
+        cli::CliCommand::AppServer(_) => "app-server",
+        cli::CliCommand::Backup(_) => "backup",
+        cli::CliCommand::Chatgpt(_) => "chatgpt",
+        cli::CliCommand::Thread(_) => "thread",
+        cli::CliCommand::Usage(_) => "usage",
         #[cfg(feature = "telemetry")]
-        cli::Command::Telemetry(_) => "telemetry",
-        cli::Command::Dashboard(_) => "dashboard",
+        cli::CliCommand::Telemetry(_) => "telemetry",
+        cli::CliCommand::Dashboard(_) => "dashboard",
         #[cfg(feature = "dot-jobs")]
-        cli::Command::DotJobs(_) => "dot-jobs",
+        cli::CliCommand::DotJobs(_) => "dot-jobs",
     };
     let _command_span = tracing::info_span!("command", command = command_name).entered();
     tracing::debug!(command = command_name, "Dispatching command");
     let requested_output_format = cli.global_args.output_format;
-    let started = std::time::Instant::now();
-    let result = (|| {
-        let output = cli.invoke(cancellation_token.clone())?;
+    let started = Instant::now();
+    let result = cancellation_token.with_scope(|cancellation| {
+        let output = cli.invoke(&cancellation)?;
         let threshold = output.elapsed_duration_warn_threshold;
         let result = (|| {
-            cancellation_token.bail_if_cancelled()?;
-            output.emit(requested_output_format)?;
-            cancellation_token.bail_if_cancelled()?;
+            cancellation.bail_if_cancelled()?;
+            let stdout = io::stdout();
+            let stdout_is_terminal = stdout.is_terminal();
+            output.emit_to(
+                &mut stdout.lock(),
+                requested_output_format,
+                stdout_is_terminal,
+                &cancellation,
+            )?;
+            cancellation.bail_if_cancelled()?;
             Ok(())
         })();
         elapsed_duration::warn_if_exceeded(command_name, started.elapsed(), threshold);
         result
-    })();
+    });
     #[cfg(feature = "telemetry")]
     if let Some(capture) = terminal_capture {
-        capture.finish(std::io::stderr())?;
+        capture.finish(io::stderr())?;
     }
     tracing::debug!(
         command = command_name,

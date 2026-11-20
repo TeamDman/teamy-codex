@@ -7,7 +7,7 @@ use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
 use std::path::PathBuf;
-use teamy_cancellation::CancellationToken;
+use std::time::Duration;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct ThreadInventoryArgs {
@@ -45,16 +45,7 @@ impl ThreadInventoryArgs {
     ///
     /// Returns an error when the read-only inventory query, digest, provenance,
     /// or atomic manifest write fails.
-    #[expect(
-        clippy::unused_async,
-        reason = "command invoke methods share the async CLI dispatch shape"
-    )]
-    pub async fn invoke(
-        self,
-        global_args: &GlobalArgs,
-        cancellation_token: CancellationToken,
-    ) -> eyre::Result<CliOutput> {
-        cancellation_token.bail_if_cancelled()?;
+    pub fn invoke(self, global_args: &GlobalArgs) -> eyre::Result<CliOutput> {
         let codex_home = resolve_codex_home(global_args.codex_home.as_deref())?;
         let rows = capture_inventory(
             &codex_home,
@@ -67,10 +58,9 @@ impl ThreadInventoryArgs {
                 overwrite_manifest: self.overwrite_manifest,
             },
         )?;
-        cancellation_token.bail_if_cancelled()?;
         // Digest and manifest work: setup plus 20 ms per selected inventory row.
         let threshold = Some(
-            std::time::Duration::from_secs(3).saturating_add(std::time::Duration::from_millis(
+            Duration::from_secs(3).saturating_add(Duration::from_millis(
                 u64::try_from(rows.len())
                     .unwrap_or(u64::MAX)
                     .saturating_mul(20),

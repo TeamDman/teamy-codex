@@ -1,0 +1,22 @@
+#[derive(Debug)]
+pub(super) struct InventorySqliteRow {
+    pub(super) task_id: String,
+    pub(super) title: String,
+    pub(super) cwd: String,
+    pub(super) recency_at_ms: Option<i64>,
+    pub(super) recency_at: Option<i64>,
+    pub(super) updated_at_ms: Option<i64>,
+    pub(super) updated_at: Option<i64>,
+    pub(super) created_at_ms: Option<i64>,
+    pub(super) created_at: Option<i64>,
+    pub(super) archived: bool,
+    pub(super) pinned: bool,
+    pub(super) agent_role: Option<String>,
+    pub(super) agent_path: Option<String>,
+    pub(super) agent_name: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) reasoning_effort: Option<String>,
+    pub(super) tokens_used: Option<i64>,
+    pub(super) source: Option<String>,
+    pub(super) thread_source: Option<String>,
+}

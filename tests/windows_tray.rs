@@ -1,10 +1,19 @@
 #![cfg(all(windows, feature = "windows-tray"))]
 
-use std::{cell::RefCell, collections::VecDeque, ffi::OsString, io, rc::Rc};
-use teamy_codex::telemetry::terminal_view::{TerminalControl, TerminalState};
-use teamy_codex::telemetry::tray_app::{EventSource, TrayControl, TrayOptions};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io;
+use std::rc::Rc;
+use teamy_codex::telemetry::terminal_view::TerminalControl;
+use teamy_codex::telemetry::terminal_view::TerminalState;
+use teamy_codex::telemetry::tray_app::EventSource;
+use teamy_codex::telemetry::tray_app::TrayControl;
+use teamy_codex::telemetry::tray_app::TrayOptions;
+use teamy_codex::telemetry::windows_foundation::ConsoleState;
+use teamy_codex::telemetry::windows_foundation::DesktopBackend;
+use teamy_codex::telemetry::windows_foundation::TrayAction;
 use teamy_codex::telemetry::windows_foundation::native::TrayEvent;
-use teamy_codex::telemetry::windows_foundation::{ConsoleState, DesktopBackend, TrayAction};
 
 #[derive(Clone, Debug, Default)]
 struct Backend(Rc<RefCell<Vec<&'static str>>>);

@@ -1,4 +1,5 @@
 use crate::backup::configured_backup_directory;
+use crate::backup::default_backup_jobs;
 use crate::backup::run_backup;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::output::CliOutput;
@@ -6,7 +7,7 @@ use crate::codex_state::resolve_codex_home;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
-use teamy_cancellation::CancellationToken;
+use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct BackupNowArgs {
@@ -21,22 +22,18 @@ impl BackupNowArgs {
     ///
     /// Returns an error when the Codex home cannot be read or the backup
     /// destination cannot be updated.
-    #[expect(
-        clippy::unused_async,
-        reason = "command invoke methods share the async CLI dispatch shape"
-    )]
-    pub async fn invoke(
+    pub fn invoke(
         self,
         global_args: &GlobalArgs,
-        cancellation_token: CancellationToken,
+        cancellation: &CancellationScope,
     ) -> eyre::Result<CliOutput> {
         let source = resolve_codex_home(global_args.codex_home.as_deref())?;
         let destination = configured_backup_directory()?;
         let report = run_backup(
             &source,
             &destination,
-            &cancellation_token,
-            self.jobs.unwrap_or_else(crate::backup::default_backup_jobs),
+            cancellation,
+            self.jobs.unwrap_or_else(default_backup_jobs),
         )?;
         // Local archival has no byte limit and may traverse arbitrary attachment trees.
         // Keep its existing copy-rate and ETA tracing separate from completion budgets.
