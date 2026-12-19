@@ -1,6 +1,8 @@
 use super::BACKUP_MANIFEST_FILE;
 use super::BackupDirectoryPath;
+use super::BackupManifest;
 use super::run_backup;
+use crate::backup::BackupSessionMetadata;
 use crate::backup::status;
 use rusqlite::Connection;
 use std::env::temp_dir;
@@ -90,16 +92,20 @@ fn create_source_fixture(source: &Path) -> PathBuf {
     rollout
 }
 
-#[test]
-fn parallel_normalized_backup_is_incremental_and_resumable() {
-    let root = temp_dir().join(format!(
+fn test_root() -> PathBuf {
+    temp_dir().join(format!(
         "teamy-codex-normalized-backup-test-{}-{}",
         id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system time should be after the Unix epoch")
             .as_nanos()
-    ));
+    ))
+}
+
+#[test]
+fn parallel_normalized_backup_is_incremental_and_resumable() {
+    let root = test_root();
     let source = root.join("source");
     let destination = root.join("destination");
     let config_path = root.join("config").join("backup.json");
@@ -162,4 +168,63 @@ fn parallel_normalized_backup_is_incremental_and_resumable() {
     );
 
     fs::remove_dir_all(&root).expect("test directory should be removable");
+}
+
+#[test]
+fn backup_fills_in_an_archived_session_with_a_compressed_rollout() {
+    let root = test_root();
+    let source = root.join("source");
+    let destination = root.join("destination");
+    let config_path = root.join("config/backup.json");
+    let backup_directory = BackupDirectoryPath::resolve(&destination).unwrap();
+    let plain = create_source_fixture(&source).with_file_name("second-rollout.jsonl");
+    fs::remove_file(&plain).unwrap();
+    let token = CancellationToken::new();
+    let backup = || token.with_scope(|scope| run_backup(&source, &backup_directory, &scope, 2));
+
+    backup().unwrap();
+    let session = destination.join("sessions/session-456");
+    let read_metadata = || {
+        let metadata = fs::read_to_string(session.join("metadata.json")).unwrap();
+        facet_json::from_str::<BackupSessionMetadata>(&metadata).unwrap()
+    };
+    assert_eq!(read_metadata().rollout_file, None);
+
+    // A Zstandard frame containing a single JSONL message.
+    let compressed = b"\x28\xb5\x2f\xfd\x20\x2a\x51\x01\x00\
+        {\"role\":\"user\",\"text\":\"archived message\"}\n";
+    let archive = plain.with_extension("jsonl.zst");
+    fs::write(&archive, compressed).unwrap();
+
+    let pending = status(&source, &backup_directory, &config_path).unwrap();
+    assert_eq!(pending.pending_sessions, 1);
+    assert_eq!(backup().unwrap().sessions_copied, 1);
+    assert_eq!(
+        fs::read(session.join("rollout.jsonl.zst")).unwrap(),
+        compressed
+    );
+    let metadata = read_metadata();
+    assert!(metadata.archived);
+    assert_eq!(metadata.rollout_file.as_deref(), Some("rollout.jsonl.zst"));
+    let manifest = BackupManifest::load(&destination.join(BACKUP_MANIFEST_FILE))
+        .unwrap()
+        .unwrap();
+    let rollout = manifest.sessions["session-456"].rollout.as_ref().unwrap();
+    assert_eq!(
+        metadata.rollout_source_signature,
+        Some(rollout.signature.clone())
+    );
+    assert_eq!(backup().unwrap().sessions_copied, 0);
+
+    let connection = Connection::open(source.join("state_5.sqlite")).unwrap();
+    connection
+        .execute(
+            "update threads set rollout_path = ?1 where id = 'session-456'",
+            [archive.to_string_lossy()],
+        )
+        .unwrap();
+    drop(connection);
+    assert_eq!(backup().unwrap().sessions_copied, 0);
+
+    fs::remove_dir_all(&root).unwrap();
 }

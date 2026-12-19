@@ -17,6 +17,7 @@ use crate::codex_state::list_threads;
 use eyre::Context;
 use eyre::ContextCompat;
 use eyre::bail;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -56,10 +57,16 @@ pub(super) fn plan_session_backup(
     let session_id = safe_session_id(&thread.id)?;
     let session_directory = destination.join("sessions").join(&session_id);
     let metadata_path = session_directory.join("metadata.json");
-    let rollout_destination = session_directory.join("rollout.jsonl");
     let rollout_source = resolve_rollout_source(source, &thread.rollout_path)?;
+    let rollout_file =
+        if rollout_source.as_deref().and_then(Path::extension) == Some(OsStr::new("zst")) {
+            "rollout.jsonl.zst"
+        } else {
+            "rollout.jsonl"
+        };
+    let rollout_destination = session_directory.join(rollout_file);
     let rollout_signature = rollout_source.as_deref().map(file_signature).transpose()?;
-    let metadata = session_metadata(thread, rollout_signature.clone());
+    let metadata = session_metadata(thread, rollout_file, rollout_signature.clone());
     let metadata_bytes = facet_json::to_vec_pretty(&metadata)?;
     let metadata_changed =
         fs::read(&metadata_path).map_or(true, |existing| existing != metadata_bytes);
@@ -105,6 +112,7 @@ fn session_rollout_is_current(
 
 fn session_metadata(
     thread: &ThreadSummary,
+    rollout_file: &str,
     rollout_source_signature: Option<BackupFileSignature>,
 ) -> BackupSessionMetadata {
     BackupSessionMetadata {
@@ -122,15 +130,22 @@ fn session_metadata(
         reasoning_effort: thread.reasoning_effort.clone(),
         rollout_file: rollout_source_signature
             .as_ref()
-            .map(|_| "rollout.jsonl".to_owned()),
+            .map(|_| rollout_file.to_owned()),
         rollout_source_signature,
     }
 }
 
 fn resolve_rollout_source(source: &Path, raw_path: &str) -> eyre::Result<Option<PathBuf>> {
-    let path = PathBuf::from(raw_path.strip_prefix(r"\\?\").unwrap_or(raw_path));
+    let mut path = PathBuf::from(raw_path.strip_prefix(r"\\?\").unwrap_or(raw_path));
     if !path.is_file() {
-        return Ok(None);
+        // Codex keeps the plain path in its state database after compression.
+        if path.extension() != Some(OsStr::new("jsonl")) {
+            return Ok(None);
+        }
+        path.set_extension("jsonl.zst");
+        if !path.is_file() {
+            return Ok(None);
+        }
     }
     let canonical = fs::canonicalize(&path)
         .with_context(|| format!("failed to resolve rollout path {}", path.display()))?;

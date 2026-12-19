@@ -98,9 +98,11 @@ and the SHA-256 of canonical ordered rows. An existing manifest is refused
 unless `--overwrite-manifest` is supplied.
 
 The backup commands create a normalized, durable-data export rather than a
-mirror of the Codex home directory. Each thread is stored as
-`sessions/<thread-id>/metadata.json` and `sessions/<thread-id>/rollout.jsonl`;
-the metadata includes the archived flag. Curated global data is stored under
+mirror of the Codex home directory. Each thread has a
+`sessions/<thread-id>/metadata.json` file that records its archived flag and
+the transcript filename when available. Transcripts are stored alongside it as
+`rollout.jsonl` or `rollout.jsonl.zst`, preserving the source format.
+Curated global data is stored under
 `global/`: `config.toml`, history/session indexes, memories, attachments, and
 generated images. Runtime markers, worktrees, build artifacts, caches,
 packages, plugin installations, databases, WAL files, and credentials such as
