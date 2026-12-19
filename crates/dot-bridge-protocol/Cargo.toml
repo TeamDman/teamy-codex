@@ -1,0 +1,61 @@
+[package]
+name = "teamy-dot-bridge-protocol"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[dependencies]
+dirs = "6.0.0"
+eyre = "0.6.12"
+facet = { package = "teamy-facet", version = "=0.50.0-rc.11" }
+facet-json = { package = "teamy-facet-json", version = "=0.50.0-rc.13" }
+tokio = { version = "1.49.0", features = ["net", "time", "io-util"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+vox = { package = "teamy-vox", git = "https://github.com/TeamDman/vox.git", rev = "db3d7b4e4f76658eda22221a72d9fbf22fa9cce5", default-features = false, features = ["runtime", "transport-local"] }
+
+[target.'cfg(windows)'.dependencies]
+vox-stream = { package = "teamy-vox-stream", git = "https://github.com/TeamDman/vox.git", rev = "db3d7b4e4f76658eda22221a72d9fbf22fa9cce5" }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[lints.rust]
+ambiguous_negative_literals = "warn"
+missing_debug_implementations = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unfulfilled_lint_expectations = "deny"
+unsafe_op_in_unsafe_fn = "warn"
+unused_lifetimes = "warn"
+
+[lints.clippy]
+absolute_paths = "warn"
+allow_attributes = "deny"
+allow_attributes_without_reason = "warn"
+as_pointer_underscore = "warn"
+assertions_on_result_states = "warn"
+cargo = { level = "warn", priority = -1 }
+clone_on_ref_ptr = "warn"
+complexity = { level = "warn", priority = -1 }
+correctness = { level = "warn", priority = -1 }
+deref_by_slicing = "warn"
+empty_drop = "warn"
+empty_enum_variants_with_brackets = "warn"
+fn_to_numeric_cast_any = "warn"
+if_then_some_else_none = "warn"
+map_err_ignore = "warn"
+multiple_crate_versions = "allow"
+multiple_unsafe_ops_per_block = "deny"
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+redundant_type_annotations = "warn"
+renamed_function_params = "warn"
+semicolon_outside_block = "warn"
+style = { level = "warn", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+unneeded_field_pattern = "warn"
+unused_result_ok = "warn"

@@ -26,6 +26,21 @@ impl DotJobsArgs {
     pub async fn invoke(self, cancellation: CancellationScope) -> eyre::Result<CliOutput> {
         match self.command {
             DotJobsCommand::Serve(args) => args.invoke(cancellation).await,
+            DotJobsCommand::Daemon(args) => args.invoke(cancellation).await,
+            DotJobsCommand::EnsureRunning(args) => {
+                cancellation.cancellable_scope(|_| args.invoke()).await
+            }
+            DotJobsCommand::RelayStatus(args) => {
+                cancellation.cancellable_scope(|_| args.invoke()).await
+            }
+            DotJobsCommand::Stop(args) => cancellation.cancellable_scope(|_| args.invoke()).await,
+            DotJobsCommand::Config(args) => cancellation.cancellable_scope(|_| args.invoke()).await,
+            DotJobsCommand::ApprovePush(args) => {
+                cancellation.cancellable_scope(|_| args.invoke()).await
+            }
+            DotJobsCommand::TestWake(args) => {
+                cancellation.cancellable_scope(|_| args.invoke()).await
+            }
             command => {
                 cancellation
                     .cancellable_scope(|_| invoke_client(command))
@@ -43,7 +58,7 @@ async fn invoke_client(command: DotJobsCommand) -> eyre::Result<CliOutput> {
         DotJobsCommand::Submit(args) => args.invoke(&client).await,
         DotJobsCommand::Status(args) => args.invoke(&client).await,
         DotJobsCommand::Result(args) => args.invoke(&client).await,
-        DotJobsCommand::Serve(_) => Err(eyre!("expected a Dot jobs client command")),
+        _ => Err(eyre!("expected a Dot jobs client command")),
     }
 }
 

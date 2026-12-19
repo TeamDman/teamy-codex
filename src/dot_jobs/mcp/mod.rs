@@ -4,6 +4,7 @@ mod claim_result;
 mod complete_params;
 mod complete_result;
 mod empty;
+mod excerpt_read_result;
 mod initialize_result;
 mod job_event;
 mod job_reference;
@@ -25,6 +26,7 @@ use super::DotJobServer;
 use super::JOB_EVENT;
 use super::JobPhase;
 use super::WebhookSubscription;
+use super::server_mode::ServerMode;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -37,6 +39,7 @@ use claim_result::ClaimResult;
 use complete_params::CompleteParams;
 use complete_result::CompleteResult;
 use empty::Empty;
+use excerpt_read_result::ExcerptReadResult;
 use facet::Facet;
 use facet_json::RawJson;
 use initialize_result::InitializeResult;
@@ -85,6 +88,7 @@ pub(super) async fn handle(
         return error(None, -32600, "Invalid request ID");
     }
     let params = request.params.as_ref().map_or("{}", AsRef::as_ref);
+    let mode = server.mode();
     match request.method {
         "initialize" => success(
             id,
@@ -101,14 +105,40 @@ pub(super) async fn handle(
             },
         ),
         "ping" => success(id, Empty {}),
-        "events/list" => success(id, mcp_catalog::EVENTS),
+        "events/list" => success(
+            id,
+            if mode.is_voice_push() {
+                super::push::EVENTS
+            } else {
+                mcp_catalog::EVENTS
+            },
+        ),
         "events/subscribe" => subscribe(&server, params, id).await,
         "events/unsubscribe" => unsubscribe(&server, params, id).await,
-        "tools/list" => success(id, mcp_catalog::TOOLS),
-        "tools/call" => match facet_json::from_str_borrowed::<ToolCall<'_>>(params) {
-            Ok(call) => success(id, call_tool(&server, &call)),
-            Err(_) => error(Some(id), -32602, "Invalid tool call"),
-        },
+        "tools/list" => success(
+            id,
+            match mode {
+                ServerMode::VoicePush => RawJson::new(r#"{"tools":[]}"#),
+                ServerMode::SyntheticWake => mcp_catalog::WAKE_TOOLS,
+                ServerMode::Excerpts => mcp_catalog::EXCERPT_TOOLS,
+                ServerMode::Jobs => mcp_catalog::TOOLS,
+            },
+        ),
+        "tools/call" => {
+            if mode.is_voice_push() {
+                return error(Some(id), -32601, "Push only");
+            }
+            match facet_json::from_str_borrowed::<ToolCall<'_>>(params) {
+                Ok(call) if mode.is_synthetic_wake() && call.name != "list_queued_jobs" => {
+                    error(Some(id), -32601, "Only synthetic ID lookup is available")
+                }
+                Ok(call) if mode.is_excerpts() => {
+                    success(id, call_excerpt_tool(&server, &call).await)
+                }
+                Ok(call) => success(id, call_tool(&server, &call)),
+                Err(_) => error(Some(id), -32602, "Invalid tool call"),
+            }
+        }
         _ => error(Some(id), -32601, "Method not found"),
     }
 }
@@ -134,6 +164,44 @@ fn call_tool(server: &DotJobServer, call: &ToolCall<'_>) -> ToolResult {
         "complete_job" => complete(server, arguments),
         _ => Err("Unknown tool"),
     };
+    let is_error = result.is_err();
+    let (text, structured_content) = match result {
+        Ok(payload) => (payload.clone(), Some(RawJson::from_owned(payload))),
+        Err(message) => (message.to_owned(), None),
+    };
+    ToolResult {
+        content: [ToolText { kind: "text", text }],
+        structured_content,
+        is_error,
+    }
+}
+
+async fn call_excerpt_tool(server: &DotJobServer, call: &ToolCall<'_>) -> ToolResult {
+    let result = async {
+        if call.name != "read_excerpt" {
+            return Err("Unknown tool");
+        }
+        let arguments = call.arguments.as_ref().map_or("{}", AsRef::as_ref);
+        let JobReference { job_id } =
+            facet_json::from_str(arguments).map_err(|_error| "Invalid excerpt ID")?;
+        let active_id = {
+            let subscriptions = server.subscriptions.lock().await;
+            let Some((active, _)) = subscriptions.active() else {
+                return Err("No active excerpt subscriber");
+            };
+            active.id.clone()
+        };
+        let Some((session_id, sequence, text)) = server.excerpts.get(job_id, &active_id) else {
+            return Err("Excerpt unavailable or expired");
+        };
+        tool_payload(&ExcerptReadResult {
+            job_id,
+            session_id,
+            sequence,
+            text,
+        })
+    }
+    .await;
     let is_error = result.is_err();
     let (text, structured_content) = match result {
         Ok(payload) => (payload.clone(), Some(RawJson::from_owned(payload))),
@@ -196,12 +264,21 @@ async fn subscribe(server: &DotJobServer, params: &str, id: RawJson<'_>) -> Resp
     let Some(url) = callback_url(&params) else {
         return error(Some(id), -32602, "Invalid event subscription");
     };
+    let mode = server.mode();
+    if mode.is_tunnel_mcp_only() && !super::wake::allowed_callback(&url) {
+        return error(Some(id), -32602, "Unsupported wake callback");
+    }
     let Some(secret) = params.delivery.secret else {
         return error(Some(id), -32602, "Missing webhook secret");
     };
     // The dedicated connector principal owns this queue. Its subscription
     // identity includes the callback and the only supported event.
-    let key = format!("dot-test-connector\n{JOB_EVENT}\n{url}\n{{}}");
+    let identity = if mode.is_voice_push() {
+        "dot-voice-push"
+    } else {
+        "dot-test-connector"
+    };
+    let key = format!("{identity}\n{JOB_EVENT}\n{url}\n{{}}");
     let sub_id = format!("sub_{:x}", Sha256::digest(key));
     let Ok(mut candidate) = WebhookSubscription::new(sub_id.clone(), url, secret) else {
         return error(Some(id), -32602, "Invalid webhook subscription");
@@ -213,21 +290,26 @@ async fn subscribe(server: &DotJobServer, params: &str, id: RawJson<'_>) -> Resp
         Some(ms) if ms > 0 => ms.clamp(60_000, 86_400_000),
         Some(_) => return error(Some(id), -32602, "Invalid subscription lifetime"),
     };
-    let mut subscriptions = server.subscriptions.lock().await;
-    if subscriptions
-        .active()
-        .is_some_and(|(active, _)| active.id != sub_id)
-    {
-        return error(
-            Some(id),
-            -32602,
-            "The dedicated queue already has an active subscription",
-        );
-    }
-    let same_key = subscriptions
-        .active()
-        .is_some_and(|(active, _)| active.id == sub_id && active.encoded_secret() == secret);
-    if !same_key && server.webhook.verify(&candidate).await.is_err() {
+
+    // Check current subscription state without holding the mutex across outbound HTTPS verification.
+    let same_key = {
+        let subscriptions = server.subscriptions.lock().await;
+        if subscriptions
+            .active()
+            .is_some_and(|(active, _)| active.id != sub_id)
+        {
+            return error(
+                Some(id),
+                -32602,
+                "The dedicated queue already has an active subscription",
+            );
+        }
+        subscriptions
+            .active()
+            .is_some_and(|(active, _)| active.id == sub_id && active.encoded_secret() == secret)
+    };
+    if !same_key && let Err(verify_error) = server.webhook.verify(&candidate).await {
+        tracing::warn!(error = %verify_error, "Dot subscription callback verification failed");
         return super::json_response(
             StatusCode::OK,
             &RpcFailure {
@@ -241,12 +323,25 @@ async fn subscribe(server: &DotJobServer, params: &str, id: RawJson<'_>) -> Resp
             },
         );
     }
+
+    let mut subscriptions = server.subscriptions.lock().await;
+    if subscriptions
+        .active()
+        .is_some_and(|(active, _)| active.id != sub_id)
+    {
+        return error(
+            Some(id),
+            -32602,
+            "The dedicated queue already has an active subscription",
+        );
+    }
     let now = Utc::now();
     let expires = now + TimeDelta::milliseconds(ttl_ms);
     if let Some((active, _)) = subscriptions.active() {
         candidate = candidate.rotate_from(active, (now + TimeDelta::minutes(5)).timestamp());
     }
-    if subscriptions.replace(Some((candidate, expires))).is_err() {
+    if let Err(save_error) = subscriptions.replace(Some((candidate, expires))) {
+        tracing::warn!(error = %save_error, "could not persist Dot subscription");
         return error(Some(id), -32603, "Could not save subscription");
     }
 
@@ -273,9 +368,13 @@ async fn unsubscribe(server: &DotJobServer, params: &str, id: RawJson<'_>) -> Re
         .current
         .as_ref()
         .is_some_and(|(sub, _)| sub.url == url)
-        && subscriptions.replace(None).is_err()
+        && let Err(remove_error) = subscriptions.replace(None)
     {
+        tracing::warn!(error = %remove_error, "could not remove Dot subscription");
         return error(Some(id), -32603, "Could not remove subscription");
+    }
+    if subscriptions.active().is_none() {
+        server.excerpts.clear();
     }
     success(id, Empty {})
 }

@@ -6,6 +6,7 @@ mod dot_job_client;
 mod dot_job_result_request;
 mod dot_job_server;
 mod dot_job_status_request;
+pub(crate) mod excerpt_bridge;
 mod https_webhook_delivery;
 mod job_id;
 mod job_phase;
@@ -14,12 +15,17 @@ mod job_record;
 mod job_reply;
 mod job_result;
 mod job_status;
+pub(crate) mod lifecycle;
 mod mcp;
+mod push;
+mod server_mode;
 mod stored_subscription;
 mod submit_dot_job_request;
 mod subscription_store;
 mod verification_challenge;
 mod verification_response;
+mod wake;
+mod wake_settings;
 mod webhook_delivery;
 mod webhook_subscription;
 
@@ -50,6 +56,9 @@ const JOB_EVENT: &str = "dot_job.queued";
 fn json_response<'a>(status: StatusCode, value: &impl Facet<'a>) -> Response {
     match facet_json::to_vec(value) {
         Ok(body) => (status, [(CONTENT_TYPE, "application/json")], body).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "could not encode Dot jobs HTTP JSON response");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }

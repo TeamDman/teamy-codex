@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 pub(super) struct SubscriptionStore {
-    path: PathBuf,
+    path: Option<PathBuf>,
     removal: watch::Sender<()>,
     pub current: Option<(WebhookSubscription, DateTime<Utc>)>,
 }
@@ -36,10 +36,18 @@ impl SubscriptionStore {
             record.map(StoredSubscription::decode).transpose()?
         };
         Ok(Self {
-            path,
+            path: Some(path),
             current,
             removal: watch::channel(()).0,
         })
+    }
+
+    pub(super) fn in_memory() -> Self {
+        Self {
+            path: None,
+            current: None,
+            removal: watch::channel(()).0,
+        }
     }
 
     pub fn active(&self) -> Option<(&WebhookSubscription, DateTime<Utc>)> {
@@ -54,29 +62,31 @@ impl SubscriptionStore {
     }
 
     pub fn replace(&mut self, next: Option<(WebhookSubscription, DateTime<Utc>)>) -> Result<()> {
-        let record = next
-            .as_ref()
-            .map(|(sub, expires)| StoredSubscription::encode(sub, *expires));
-        let bytes = facet_json::to_string(&record)
-            .map_err(|_error| eyre!("could not encode subscription state"))?;
-        let temp = self.path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&temp)
-            .map_err(|_error| eyre!("could not create subscription state"))?;
-        let saved = file
-            .write_all(bytes.as_bytes())
-            .and_then(|()| file.sync_all());
-        drop(file);
-        if saved.and_then(|()| fs::rename(&temp, &self.path)).is_err() {
-            let _cleanup = fs::remove_file(&temp);
-            return Err(eyre!("could not replace subscription state"));
+        if let Some(path) = self.path.as_ref() {
+            let record = next
+                .as_ref()
+                .map(|(sub, expires)| StoredSubscription::encode(sub, *expires));
+            let bytes = facet_json::to_string(&record)
+                .map_err(|_error| eyre!("could not encode subscription state"))?;
+            let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options
+                .open(&temp)
+                .map_err(|_error| eyre!("could not create subscription state"))?;
+            let saved = file
+                .write_all(bytes.as_bytes())
+                .and_then(|()| file.sync_all());
+            drop(file);
+            if saved.and_then(|()| fs::rename(&temp, path)).is_err() {
+                let _cleanup = fs::remove_file(&temp);
+                return Err(eyre!("could not replace subscription state"));
+            }
         }
         if next.is_none() {
             self.removal.send_replace(());

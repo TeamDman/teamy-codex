@@ -17,6 +17,11 @@ name = "teamy_codex"
 path = "src/lib.rs"
 
 [dependencies]
+rcgen = { version = "0.14.10", optional = true }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"], optional = true }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "service"], optional = true }
+teamy-dot-bridge-protocol = { path = "crates/dot-bridge-protocol", optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"], optional = true }
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"], optional = true }
 hmac = { version = "0.12.1", default-features = false, optional = true }
@@ -31,11 +36,11 @@ unicode-width = "0.2"
 color-eyre = "0.6.5"
 dirs = "6.0.0"
 eyre = "0.6.12"
-facet = { package = "teamy-facet", version = "=0.50.0-rc.10", features = ["uuid", "compact_str", "chrono", "net"] }
-facet-csv = { package = "teamy-facet-csv", version = "=0.50.0-rc.12" }
-facet-json = { package = "teamy-facet-json", version = "=0.50.0-rc.12" }
-facet-pretty = { package = "teamy-facet-pretty", version = "=0.50.0-rc.8" }
-figue = { package = "teamy-figue", version = "=6.0.0-rc.8", features = ["arbitrary"] }
+facet = { package = "teamy-facet", version = "=0.50.0-rc.11", features = ["uuid", "compact_str", "chrono", "net"] }
+facet-csv = { package = "teamy-facet-csv", version = "=0.50.0-rc.13" }
+facet-json = { package = "teamy-facet-json", version = "=0.50.0-rc.13" }
+facet-pretty = { package = "teamy-facet-pretty", version = "=0.50.0-rc.9" }
+figue = { package = "teamy-figue", version = "=6.0.0-rc.10", features = ["arbitrary"] }
 humantime = "2.3.0"
 rusqlite = { version = "0.32.1", features = ["backup", "bundled"] }
 sha2 = "0.10.9"
@@ -48,8 +53,8 @@ tracing-subscriber = { version = "0.3.19", default-features = false, features = 
     "registry",
 ] }
 tracing-tracy = { version = "0.11", optional = true, default-features = false, features = ["enable", "system-tracing", "context-switch-tracing", "sampling", "code-transfer", "callstack-inlines", "only-localhost"] }
-teamy-cancellation = { version = "=0.8.3", features = ["async", "figue", "arbitrary", "io"] }
-teamy-tracing = { version = "=0.2.3", default-features = false }
+teamy-cancellation = { version = "=0.8.5", features = ["async", "figue", "arbitrary", "io"] }
+teamy-tracing = { version = "=0.3.1", default-features = false }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"], optional = true }
 
 [dev-dependencies]
@@ -64,7 +69,7 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [features]
-dot-jobs = ["dep:axum", "dep:base64", "dep:hmac", "dep:reqwest", "dep:subtle", "dep:uuid"]
+dot-jobs = ["dep:rcgen", "dep:tokio-rustls", "dep:hyper", "dep:hyper-util", "dep:teamy-dot-bridge-protocol", "dep:axum", "dep:base64", "dep:hmac", "dep:reqwest", "dep:subtle", "dep:uuid"]
 default = ["telemetry"]
 telemetry = ["teamy-tracing/otlp-http", "dep:ratatui"]
 windows-tray = ["telemetry", "windows/Wdk_System_Threading", "windows/Win32_Foundation", "windows/Win32_Graphics_Gdi", "windows/Win32_Security", "windows/Win32_System_Kernel", "windows/Win32_System_LibraryLoader", "windows/Win32_System_Pipes", "windows/Win32_System_Threading", "windows/Win32_UI_Shell", "windows/Win32_UI_WindowsAndMessaging"]

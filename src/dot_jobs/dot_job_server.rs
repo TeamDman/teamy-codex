@@ -12,6 +12,7 @@ use super::claim_id::ClaimId;
 use super::job_record::JobRecord;
 use super::json_response;
 use super::mcp;
+use super::server_mode::ServerMode;
 use super::subscription_store::SubscriptionStore;
 use axum::Router;
 use axum::body::Bytes;
@@ -38,17 +39,24 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
+use uuid::Uuid;
 
 const MAX_JOBS: usize = 32;
+const SYNTHETIC_WAKE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Job service with separate caller and connector credentials. Job bodies stay in memory.
 #[derive(Clone)]
 pub struct DotJobServer {
     pub(super) subscriptions: Arc<AsyncMutex<SubscriptionStore>>,
     pub(super) webhook: Arc<dyn WebhookDelivery>,
+    pub(super) excerpts: Arc<super::excerpt_bridge::Excerpts>,
+    pub(super) managed: Option<Arc<super::lifecycle::Control>>,
+    mode: ServerMode,
     jobs: Arc<Mutex<HashMap<JobId, JobRecord>>>,
     caller_key: [u8; 32],
     connector_key: [u8; 32],
@@ -56,7 +64,9 @@ pub struct DotJobServer {
 
 impl Debug for DotJobServer {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DotJobServer").finish_non_exhaustive()
+        f.debug_struct("DotJobServer")
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
     }
 }
 
@@ -84,19 +94,134 @@ impl DotJobServer {
         if bool::from(caller_key.ct_eq(&connector_key)) {
             bail!("Dot jobs caller and connector credentials must differ");
         }
-        Ok(Self {
-            subscriptions: Arc::new(AsyncMutex::new(SubscriptionStore::load(
-                subscriptions_file,
-            )?)),
-            webhook,
-            jobs: Arc::default(),
+        Ok(Self::from_keys(
             caller_key,
             connector_key,
-        })
+            SubscriptionStore::load(subscriptions_file)?,
+            webhook,
+        ))
+    }
+
+    pub(super) fn from_keys(
+        caller_key: [u8; 32],
+        connector_key: [u8; 32],
+        store: SubscriptionStore,
+        webhook: Arc<dyn WebhookDelivery>,
+    ) -> Self {
+        Self {
+            managed: None,
+            subscriptions: Arc::new(AsyncMutex::new(store)),
+            webhook,
+            jobs: Arc::default(),
+            excerpts: Arc::default(),
+            mode: ServerMode::Jobs,
+            caller_key,
+            connector_key,
+        }
+    }
+
+    pub(super) fn local_only(pairing: &str, control: Arc<super::lifecycle::Control>) -> Self {
+        // The managed local service binds no HTTP listener and has no connector
+        // credential or subscription. A private, unreachable connector key also
+        // prevents accidental admission if the router is constructed later.
+        let mut server = Self::from_keys(
+            Sha256::digest(pairing).into(),
+            Sha256::digest(Uuid::new_v4().as_bytes()).into(),
+            SubscriptionStore::in_memory(),
+            Arc::new(super::HttpsWebhookDelivery),
+        )
+        .with_excerpt_mode();
+        server.managed = Some(control);
+        server
+    }
+
+    // A physically separate queue: no shared subscriptions, excerpts, or
+    // caller routes. There is no input field for the event data.
+    pub(super) fn wake_only(webhook: Arc<dyn WebhookDelivery>) -> Self {
+        let mut server = Self::from_keys(
+            Sha256::digest(Uuid::new_v4().as_bytes()).into(),
+            Sha256::digest(Uuid::new_v4().as_bytes()).into(),
+            SubscriptionStore::in_memory(),
+            webhook,
+        );
+        server.mode = ServerMode::SyntheticWake;
+        server
+    }
+
+    pub(super) fn voice_push_only(webhook: Arc<dyn WebhookDelivery>) -> Self {
+        let mut server = Self::from_keys(
+            Sha256::digest(Uuid::new_v4().as_bytes()).into(),
+            Sha256::digest(Uuid::new_v4().as_bytes()).into(),
+            SubscriptionStore::in_memory(),
+            webhook,
+        );
+        server.mode = ServerMode::VoicePush;
+        server
+    }
+
+    pub(super) const fn mode(&self) -> ServerMode {
+        self.mode
+    }
+
+    pub(super) async fn send_synthetic(&self) -> Option<String> {
+        if !self.mode.is_synthetic_wake() {
+            return None;
+        }
+        let subscription = self.subscriptions.lock().await.active()?.0.id.clone();
+        let id = JobId::new();
+        let prompt = JobPrompt::try_from("Synthetic Dot wake".to_owned()).ok()?;
+        if !self.queue_synthetic_job(id, prompt) {
+            return None;
+        }
+        let (done_tx, done_rx) = oneshot::channel();
+        self.clone()
+            .schedule_delivery_with_notify(subscription, id, Some(done_tx));
+        match timeout(SYNTHETIC_WAKE_TIMEOUT, done_rx).await {
+            Ok(Ok(true)) => Some(id.to_string()),
+            Ok(Ok(false) | Err(_)) => None,
+            Err(elapsed) => {
+                tracing::warn!(job_id = %id, %elapsed, "timed out waiting for synthetic wake webhook delivery");
+                None
+            }
+        }
+    }
+
+    fn queue_synthetic_job(&self, id: JobId, prompt: JobPrompt) -> bool {
+        let mut jobs = self.jobs();
+        if jobs
+            .values()
+            .any(|item| item.status.delivery == DeliveryPhase::Pending)
+        {
+            return false;
+        }
+        jobs.clear();
+        let _inserted = jobs.insert(id, JobRecord::new(id, prompt));
+        true
+    }
+
+    #[must_use]
+    pub(crate) const fn with_excerpt_mode(mut self) -> Self {
+        self.mode = ServerMode::Excerpts;
+        self
+    }
+
+    #[must_use]
+    pub(crate) const fn excerpts_enabled(&self) -> bool {
+        self.mode.is_excerpts()
+    }
+
+    pub(super) fn excerpt_caller_allowed(&self, token: &str) -> bool {
+        bool::from(Sha256::digest(token).as_slice().ct_eq(&self.caller_key))
     }
 
     /// Create the authenticated job and Streamable HTTP MCP routes.
     pub fn router(&self) -> Router {
+        if self.mode.is_tunnel_mcp_only() {
+            return Router::new()
+                .route("/mcp", post(mcp::handle))
+                .layer(DefaultBodyLimit::max(16 * 1024))
+                .with_state(self.clone());
+        }
         Router::new()
             .route("/jobs", post(Self::submit))
             .route("/jobs/{id}", get(Self::status))
@@ -107,7 +232,8 @@ impl DotJobServer {
     }
 
     pub(super) fn connector_allowed(&self, headers: &HeaderMap) -> bool {
-        !headers.contains_key(header::ORIGIN) && Self::authorized(headers, &self.connector_key)
+        !headers.contains_key(header::ORIGIN)
+            && (self.mode.is_tunnel_mcp_only() || Self::authorized(headers, &self.connector_key))
     }
 
     fn authorized(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
@@ -131,7 +257,7 @@ impl DotJobServer {
         headers: HeaderMap,
         body: Bytes,
     ) -> impl IntoResponse {
-        if !Self::authorized(&headers, &server.caller_key) {
+        if !server.mode.is_jobs() || !Self::authorized(&headers, &server.caller_key) {
             return StatusCode::UNAUTHORIZED.into_response();
         }
         let Ok(SubmitDotJobRequest { prompt }) = facet_json::from_slice(&body) else {
@@ -154,6 +280,21 @@ impl DotJobServer {
             }
             let _inserted = jobs.insert(id, record);
         }
+        server.schedule_delivery(subscription_id, id);
+        json_response(StatusCode::CREATED, &status)
+    }
+
+    pub(super) fn schedule_delivery(self, subscription_id: String, id: JobId) {
+        self.schedule_delivery_with_notify(subscription_id, id, None);
+    }
+
+    fn schedule_delivery_with_notify(
+        self,
+        subscription_id: String,
+        id: JobId,
+        notify: Option<oneshot::Sender<bool>>,
+    ) {
+        let server = self;
         let event_id = format!("evt_{id}");
         let event = mcp::JobEvent {
             event_id: event_id.clone(),
@@ -177,14 +318,38 @@ impl DotJobServer {
                     let remaining = (expires - Utc::now()).to_std().unwrap_or_default();
                     tokio::select! {
                         biased;
-                        _ = removed.changed() => false,
+                        _ = removed.changed() => {
+                            tracing::info!(job_id = %id, "Dot webhook delivery aborted because subscription was removed");
+                            false
+                        }
                         result = timeout(remaining, server.webhook.deliver(&sub, &event_id, &bytes)) => {
-                            result.is_ok_and(|sent| sent.is_ok())
+                            match result {
+                                Ok(Ok(())) => true,
+                                Ok(Err(error)) => {
+                                    tracing::warn!(job_id = %id, %error, "Dot webhook delivery failed");
+                                    false
+                                }
+                                Err(elapsed) => {
+                                    tracing::warn!(job_id = %id, %elapsed, "Dot webhook delivery timed out");
+                                    false
+                                }
+                            }
                         }
                     }
                 }
-                _ => false,
+                (None, _) => {
+                    tracing::warn!(job_id = %id, "Dot webhook delivery skipped because subscription is no longer active");
+                    false
+                }
+                (_, Err(error)) => {
+                    tracing::warn!(job_id = %id, %error, "could not encode Dot webhook event");
+                    false
+                }
             };
+            if server.mode.is_excerpts() {
+                server.excerpts.update(id, delivered);
+                tracing::info!(job_id = %id, delivered, "Dot excerpt webhook delivery finished");
+            }
             if let Some(job) = server.jobs().get_mut(&id) {
                 job.status.delivery = if delivered {
                     DeliveryPhase::Accepted
@@ -194,8 +359,10 @@ impl DotJobServer {
                 job.status.delivery_elapsed_ms = Some(job.elapsed_ms());
                 tracing::info!(job_id = %id, delivered, elapsed_ms = job.elapsed_ms(), "Dot webhook delivery finished");
             }
+            if let Some(tx) = notify {
+                let _ignored = tx.send(delivered);
+            }
         });
-        json_response(StatusCode::CREATED, &status)
     }
 
     #[expect(
@@ -208,7 +375,7 @@ impl DotJobServer {
         headers: HeaderMap,
         Path(id): Path<String>,
     ) -> impl IntoResponse {
-        if !Self::authorized(&headers, &server.caller_key) {
+        if !server.mode.is_jobs() || !Self::authorized(&headers, &server.caller_key) {
             return StatusCode::UNAUTHORIZED.into_response();
         }
         let Ok(id) = id.parse() else {
@@ -234,7 +401,7 @@ impl DotJobServer {
         headers: HeaderMap,
         Path(id): Path<String>,
     ) -> impl IntoResponse {
-        if !Self::authorized(&headers, &server.caller_key) {
+        if !server.mode.is_jobs() || !Self::authorized(&headers, &server.caller_key) {
             return StatusCode::UNAUTHORIZED.into_response();
         }
         let Ok(id) = id.parse() else {
