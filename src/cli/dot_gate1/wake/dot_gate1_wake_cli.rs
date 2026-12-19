@@ -67,8 +67,14 @@ impl DotGate1WakeArgs {
                 _ = input.read(&mut buf) => {}
             }
         };
+        let client = Client::autostart()?;
+        let status = client.ensure_running().await?;
+        tracing::info!(
+            running = status.running,
+            "Teamy Broker ready for Dot wake tunnel"
+        );
         TunnelRunRequest::wake(
-            &Client::new(None)?,
+            &client,
             config,
             settings.client,
             ca,

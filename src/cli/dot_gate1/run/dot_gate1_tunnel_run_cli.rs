@@ -47,6 +47,12 @@ impl DotGate1TunnelRunArgs {
     pub(crate) async fn invoke(self, cancellation: CancellationScope) -> eyre::Result<CliOutput> {
         let broker = Gate1BrokerConfig::load(self.broker_config.as_deref())?;
         let destination = TunnelRunRequest::destination(&self.tunnel_client)?;
+        let client = Client::autostart()?;
+        let status = client.ensure_running().await?;
+        tracing::info!(
+            running = status.running,
+            "Teamy Broker ready for Gate 1 tunnel"
+        );
         TunnelRunRequest::new(
             self.tunnel_id,
             self.oauth_issuer,
@@ -56,7 +62,7 @@ impl DotGate1TunnelRunArgs {
             destination,
             (self.gateway_port, self.health_port),
         )?
-        .execute(&Client::new(None)?, &cancellation)
+        .execute(&client, &cancellation)
         .await?;
         Ok(CliOutput::none(None))
     }

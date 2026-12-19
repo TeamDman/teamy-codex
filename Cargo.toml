@@ -62,7 +62,7 @@ opentelemetry-proto = { version = "0.31.0", default-features = false, features =
 prost = "0.14.1"
 
 [target.'cfg(windows)'.dependencies]
-teamy-broker-sdk = { git = "https://github.com/TeamDman/teamy-broker.git", rev = "cadb5d44e616d48aff3522e3e230b1a75abf65c2", optional = true }
+teamy-broker-sdk = { git = "https://github.com/TeamDman/teamy-broker.git", rev = "7bfe82a0f4eeb1c3359627bc9f58f93fc321033a", optional = true }
 windows = { version = "0.62.2", features = [
     "Win32_Globalization",
     "Win32_Storage_FileSystem",
