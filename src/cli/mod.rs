@@ -4,6 +4,7 @@ pub mod chatgpt;
 mod cli;
 mod cli_command;
 pub mod dashboard;
+pub mod dot_gate1;
 #[cfg(feature = "dot-jobs")]
 pub mod dot_jobs;
 pub mod global_args;

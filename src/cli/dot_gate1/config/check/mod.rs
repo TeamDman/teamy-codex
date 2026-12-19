@@ -1,0 +1,2 @@
+mod dot_gate1_config_check_cli;
+pub use dot_gate1_config_check_cli::DotGate1ConfigCheckArgs;

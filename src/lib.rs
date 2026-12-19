@@ -10,6 +10,7 @@ pub mod codex_app_server_process;
 pub mod codex_app_server_stdio;
 mod codex_app_server_websocket;
 mod codex_state;
+mod dot_gate1_config;
 #[cfg(feature = "dot-jobs")]
 pub mod dot_jobs;
 pub mod elapsed_duration;
@@ -116,6 +117,7 @@ pub fn main() -> eyre::Result<()> {
         #[cfg(feature = "telemetry")]
         cli::CliCommand::Telemetry(_) => "telemetry",
         cli::CliCommand::Dashboard(_) => "dashboard",
+        cli::CliCommand::DotGate1(_) => "dot-gate1",
         #[cfg(feature = "dot-jobs")]
         cli::CliCommand::DotJobs(_) => "dot-jobs",
     };

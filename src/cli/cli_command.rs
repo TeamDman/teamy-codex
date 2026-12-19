@@ -2,6 +2,7 @@ use super::app_server::AppServerArgs;
 use super::backup::BackupArgs;
 use super::chatgpt::ChatgptArgs;
 use super::dashboard::DashboardArgs;
+use super::dot_gate1::DotGate1Args;
 #[cfg(feature = "dot-jobs")]
 use super::dot_jobs::DotJobsArgs;
 use super::global_args::GlobalArgs;
@@ -25,6 +26,8 @@ pub enum CliCommand {
     #[cfg(feature = "telemetry")]
     Telemetry(TelemetryArgs),
     Dashboard(DashboardArgs),
+    /// Manage settings for the Dot Gate 1 test runner.
+    DotGate1(DotGate1Args),
     #[cfg(feature = "dot-jobs")]
     DotJobs(DotJobsArgs),
 }
@@ -47,6 +50,7 @@ impl CliCommand {
             #[cfg(feature = "telemetry")]
             Self::Telemetry(args) => args.invoke(cancellation).await,
             Self::Dashboard(args) => args.invoke(global_args, cancellation).await,
+            Self::DotGate1(args) => args.invoke(),
             #[cfg(feature = "dot-jobs")]
             Self::DotJobs(args) => args.invoke(cancellation).await,
         }
