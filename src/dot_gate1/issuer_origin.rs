@@ -8,7 +8,7 @@ pub(super) struct IssuerOrigin {
 }
 
 impl IssuerOrigin {
-    pub(super) fn is_loopback(&self) -> bool {
+    pub(super) const fn is_loopback(&self) -> bool {
         self.loopback
     }
 }

@@ -4,13 +4,16 @@ mod tests;
 use super::issuer_origin::IssuerOrigin;
 use super::tunnel_id::TunnelId;
 use super::tunnel_id_source::TunnelIdSource;
-use crate::config::Gate1BrokerConfig;
+use crate::dot_gate1_config::Gate1BrokerConfig;
 use eyre::Context;
 use eyre::ensure;
+use eyre::eyre;
+use std::env;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::str;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -18,11 +21,13 @@ use teamy_broker_sdk::AcquireRequest;
 use teamy_broker_sdk::Backend;
 use teamy_broker_sdk::Client;
 use teamy_broker_sdk::Secret;
+use teamy_cancellation::CancellationScope;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
 use tokio::process::Command;
+use tokio::time::sleep;
+use tokio::time::timeout;
 
 const RUNTIME_KEY_ENV: &str = "CONTROL_PLANE_API_KEY";
 const DEFAULT_CONTROL_PLANE_ORIGIN: &str = "https://api.openai.com";
@@ -91,14 +96,14 @@ impl TunnelRunRequest {
         }
     }
 
-    pub(crate) async fn execute(&self, client: &Client) -> eyre::Result<()> {
+    pub(crate) async fn execute(
+        &self,
+        client: &Client,
+        cancellation: &CancellationScope,
+    ) -> eyre::Result<()> {
         self.validate_launch_files()?;
-        let mut interrupt = tokio::signal::windows::ctrl_c()
-            .wrap_err("could not register the Gate 1 Ctrl+C handler")?;
-        self.run_with(client, |id| self.command(id), async {
-            let _ = interrupt.recv().await;
-        })
-        .await
+        self.run_with(client, |id| self.command(id), cancellation.cancelled())
+            .await
     }
 
     fn validate_launch_files(&self) -> eyre::Result<()> {
@@ -117,14 +122,14 @@ impl TunnelRunRequest {
         let mut command = Command::new(executable);
         command.env_clear().creation_flags(CREATE_NO_WINDOW);
         for name in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
-            if let Some(value) = std::env::var_os(name) {
+            if let Some(value) = env::var_os(name) {
                 command.env(name, value);
             }
         }
         command
     }
 
-    /// Validate the tunnel client executable path and return the explicit OpenAI control-plane
+    /// Validate the tunnel client executable path and return the explicit `OpenAI` control-plane
     /// origin passed to both Teamy Broker and `tunnel-client.exe`.
     pub(crate) fn destination(executable: &Path) -> eyre::Result<String> {
         ensure!(
@@ -200,6 +205,7 @@ impl TunnelRunRequest {
         .await
     }
 
+    #[cfg(feature = "dot-jobs")]
     pub(crate) async fn wake(
         client: &Client,
         broker: Gate1BrokerConfig,
@@ -290,8 +296,8 @@ impl TunnelRunRequest {
     ) -> eyre::Result<()> {
         tokio::pin!(cancellation);
         let mut child = secret.expose(|bytes| {
-            let token = std::str::from_utf8(bytes)
-                .map_err(|_| eyre::eyre!("invalid tunnel key encoding"))?;
+            let token =
+                str::from_utf8(bytes).map_err(|_redacted| eyre!("invalid tunnel key encoding"))?;
             ensure!(
                 !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
                 "invalid tunnel key format"
@@ -324,7 +330,7 @@ impl TunnelRunRequest {
             tokio::select! {
                 biased;
                 () = &mut cancellation => break Ok(()),
-                () = tokio::time::sleep(delay) => {}
+                () = sleep(delay) => {}
                 status = child.wait() => {
                     break status.wrap_err("could not wait for the tunnel client").and_then(|status| {
                         secret.expose(|_| ())?;
@@ -336,7 +342,7 @@ impl TunnelRunRequest {
         };
         let stopped = Self::terminate_and_reap(&mut child).await;
         for task in [stderr, stdout].into_iter().flatten() {
-            let _ = task.await;
+            let _joined = task.await;
         }
         stopped.and(result)
     }
@@ -348,7 +354,7 @@ impl TunnelRunRequest {
         {
             return Err(error).wrap_err("could not terminate the Gate 1 tunnel client");
         }
-        tokio::time::timeout(Duration::from_secs(5), child.wait())
+        timeout(Duration::from_secs(5), child.wait())
             .await
             .wrap_err("timed out reaping the Gate 1 tunnel client")?
             .wrap_err("could not reap the Gate 1 tunnel client")?;
@@ -438,10 +444,7 @@ async fn drain_diagnostics(mut stream: impl AsyncRead + Unpin) {
         tail.push_str(&String::from_utf8_lossy(&bytes[..count]).to_ascii_lowercase());
         if let Some(kind) = classify_tunnel_diagnostic(&tail) {
             if Some(kind) != last {
-                let mut stderr = tokio::io::stderr();
-                let _written = stderr
-                    .write_all(format!("Tunnel diagnostic: {kind}\n").as_bytes())
-                    .await;
+                tracing::warn!(%kind, "Tunnel diagnostic");
             }
             last = Some(kind);
         }

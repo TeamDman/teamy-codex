@@ -1,13 +1,18 @@
+use super::IssuerOrigin;
+use super::TunnelId;
 use super::TunnelRunRequest;
-use crate::config::Gate1BrokerConfig;
+use crate::dot_gate1_config::Gate1BrokerConfig;
 use sha2::Digest;
 use sha2::Sha256;
 use std::env;
 use std::fs;
 use std::future::pending;
 use std::io::Write;
+use std::net::Ipv4Addr;
+use std::net::TcpListener;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 use teamy_broker_sdk::AcquireRequest;
@@ -27,20 +32,24 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use uuid::Uuid;
+
 fn account() -> &'static str {
-    static VALUE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static VALUE: OnceLock<String> = OnceLock::new();
     VALUE.get_or_init(|| format!("{}@example.test", Uuid::new_v4()))
 }
+
 fn tunnel_id() -> &'static str {
-    static VALUE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static VALUE: OnceLock<String> = OnceLock::new();
     VALUE.get_or_init(|| format!("tunnel_{}", Uuid::new_v4().simple()))
 }
+
 fn referenced_tunnel_id() -> &'static str {
-    static VALUE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static VALUE: OnceLock<String> = OnceLock::new();
     VALUE.get_or_init(|| format!("tunnel_{}", Uuid::new_v4().simple()))
 }
+
 fn runtime_key_ref() -> &'static str {
-    static VALUE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static VALUE: OnceLock<String> = OnceLock::new();
     VALUE.get_or_init(|| {
         format!(
             "op://{}/{}/{}",
@@ -50,8 +59,9 @@ fn runtime_key_ref() -> &'static str {
         )
     })
 }
+
 fn tunnel_id_ref() -> &'static str {
-    static VALUE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static VALUE: OnceLock<String> = OnceLock::new();
     VALUE.get_or_init(|| {
         format!(
             "op://{}/{}/{}",
@@ -61,21 +71,23 @@ fn tunnel_id_ref() -> &'static str {
         )
     })
 }
+
 fn synthetic_key() -> &'static str {
-    static VALUE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static VALUE: OnceLock<String> = OnceLock::new();
     VALUE.get_or_init(|| Uuid::new_v4().simple().to_string())
 }
+
 fn destination() -> &'static str {
-    static VALUE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static VALUE: OnceLock<String> = OnceLock::new();
     VALUE.get_or_init(|| format!("https://{}.test", Uuid::new_v4()))
 }
+
 fn loopback_port() -> eyre::Result<u16> {
-    Ok(
-        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?
-            .local_addr()?
-            .port(),
-    )
+    Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port())
 }
+
 const MARKER_ENV: &str = "TEAMY_DOT_GATE1_TEST_MARKER";
 const HOLD_ENV: &str = "TEAMY_DOT_GATE1_TEST_HOLD_MARKER";
 const TEST_DEADLINE: Duration = Duration::from_secs(12);
@@ -305,8 +317,6 @@ impl Drop for ProbeMarker {
 
 #[test]
 fn oauth_forwarding_is_limited_to_the_exact_local_origins() -> eyre::Result<()> {
-    use super::TunnelId;
-
     let mut request = run_request(Some(tunnel_id()), None)?;
     let tunnel_id = TunnelId::try_from(tunnel_id().to_owned())?;
     let public = request.command(&tunnel_id);
@@ -315,7 +325,7 @@ fn oauth_forwarding_is_limited_to_the_exact_local_origins() -> eyre::Result<()> 
             .starts_with("--harpoon.oauth-forward-origin")
     }));
 
-    let host = std::net::Ipv4Addr::LOCALHOST;
+    let host = Ipv4Addr::LOCALHOST;
     let issuer = format!("https://{host}:{}", loopback_port()?);
     request.oauth_issuer = issuer.clone().try_into()?;
     let local = request.command(&tunnel_id);
@@ -339,12 +349,10 @@ fn oauth_forwarding_is_limited_to_the_exact_local_origins() -> eyre::Result<()> 
 
 #[test]
 fn disallows_other_private_addresses_and_issuer_urls_with_paths() {
-    use super::IssuerOrigin;
-
     let port = loopback_port().unwrap();
-    let host = std::net::Ipv4Addr::LOCALHOST;
-    let other = std::net::Ipv4Addr::new(127, 0, 0, 2);
-    let private = std::net::Ipv4Addr::new(192, 168, 1, 2);
+    let host = Ipv4Addr::LOCALHOST;
+    let other = Ipv4Addr::new(127, 0, 0, 2);
+    let private = Ipv4Addr::new(192, 168, 1, 2);
     for invalid in [
         format!("http://{host}:{port}"),
         format!("https://{other}:{port}"),
@@ -353,7 +361,7 @@ fn disallows_other_private_addresses_and_issuer_urls_with_paths() {
         format!("https://{host}:{port}/authorize"),
         format!("https://user@{host}:{port}"),
     ] {
-        assert!(IssuerOrigin::try_from(invalid).is_err());
+        let _err = IssuerOrigin::try_from(invalid).err().unwrap();
     }
 }
 
@@ -476,12 +484,9 @@ async fn reject_referenced_tunnel_id(
         ),
     )
     .await?;
-    let _ = finished.send(());
+    let _sent = finished.send(());
     timeout(TEST_DEADLINE, broker).await???;
-    assert!(
-        outcome.is_err(),
-        "the runner must reject the configured tunnel ID"
-    );
+    let _err = outcome.expect_err("the runner must reject the configured tunnel ID");
     Ok(())
 }
 

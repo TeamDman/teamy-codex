@@ -25,7 +25,7 @@ mod subscription_store;
 mod verification_challenge;
 mod verification_response;
 mod wake;
-mod wake_settings;
+pub(crate) mod wake_settings;
 mod webhook_delivery;
 mod webhook_subscription;
 

@@ -50,7 +50,7 @@ impl CliCommand {
             #[cfg(feature = "telemetry")]
             Self::Telemetry(args) => args.invoke(cancellation).await,
             Self::Dashboard(args) => args.invoke(global_args, cancellation).await,
-            Self::DotGate1(args) => args.invoke(),
+            Self::DotGate1(args) => args.invoke(cancellation).await,
             #[cfg(feature = "dot-jobs")]
             Self::DotJobs(args) => args.invoke(cancellation).await,
         }

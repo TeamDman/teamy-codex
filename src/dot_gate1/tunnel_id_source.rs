@@ -1,7 +1,8 @@
 use super::tunnel_id::TunnelId;
 use eyre::Context;
 use eyre::ensure;
-use std::future::Future;
+use eyre::eyre;
+use std::str;
 use teamy_broker_sdk::AcquireRequest;
 use teamy_broker_sdk::Backend;
 use teamy_broker_sdk::Client;
@@ -23,9 +24,9 @@ impl TunnelIdSource {
                 expected,
             });
         }
-        expected.map(Self::Literal).ok_or_else(|| {
-            eyre::eyre!("set tunnel-id-ref in the Broker config or supply --tunnel-id")
-        })
+        expected
+            .map(Self::Literal)
+            .ok_or_else(|| eyre!("set tunnel-id-ref in the Broker config or supply --tunnel-id"))
     }
 
     pub(super) async fn resolve(
@@ -57,8 +58,8 @@ impl TunnelIdSource {
         };
 
         let resolved = lease.expose(|bytes| {
-            let value = std::str::from_utf8(bytes)
-                .map_err(|_| eyre::eyre!("invalid tunnel ID field encoding"))?;
+            let value = str::from_utf8(bytes)
+                .map_err(|_redacted| eyre!("invalid tunnel ID field encoding"))?;
             TunnelId::try_from(value.to_owned())
         });
         client

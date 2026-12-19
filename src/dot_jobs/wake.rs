@@ -146,7 +146,9 @@ impl Wake {
         let root_dir = self.root_dir.clone();
         let connection = endpoint.connection.clone();
         let task = tokio::spawn(async move {
-            if let Err(error) = supervise(queue, phase.clone(), dir, endpoint, rx).await {
+            if let Err(error) =
+                supervise(queue, phase.clone(), root_dir.clone(), dir, endpoint, rx).await
+            {
                 tracing::warn!(%error, "Dot wake supervisor exited with error");
             }
             phase.send_replace(if root_dir.join(&connection).join("wake.json").exists() {
@@ -262,12 +264,8 @@ async fn ready(health: &Path, client: &reqwest::Client) -> bool {
 }
 
 pub(super) fn runner() -> Result<PathBuf> {
-    let helper = env::current_exe()?.with_file_name("teamy-codex-dot-gate1.exe");
-    ensure!(
-        helper.is_file(),
-        "install the matching Broker runner at {}",
-        helper.display()
-    );
+    let helper = env::current_exe().wrap_err("could not locate current teamy-codex executable")?;
+    ensure!(cfg!(windows), "managed Dot wake tunnels require Windows");
     Ok(helper)
 }
 
@@ -286,6 +284,7 @@ async fn terminate_and_reap(child: &mut Child) {
 
 fn spawn_wake_helper(
     helper: &Path,
+    root_dir: &Path,
     connection: &str,
     attempt: Uuid,
     port: u16,
@@ -295,6 +294,9 @@ fn spawn_wake_helper(
     cmd.creation_flags(CREATE_NO_WINDOW);
     let mut child = cmd
         .args([
+            "--log-filter",
+            "warn",
+            "dot-gate1",
             "wake",
             "--connection",
             connection,
@@ -302,13 +304,15 @@ fn spawn_wake_helper(
             &attempt.to_string(),
             "--port",
             &port.to_string(),
+            "--config-dir",
         ])
+        .arg(root_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .wrap_err("could not spawn teamy-codex-dot-gate1 wake helper")?;
+        .wrap_err("could not spawn teamy-codex dot-gate1 wake helper")?;
     let input = child
         .stdin
         .take()
@@ -330,6 +334,7 @@ fn spawn_wake_helper(
 async fn supervise(
     queue: DotJobServer,
     phase: watch::Sender<WakeState>,
+    root_dir: PathBuf,
     dir: PathBuf,
     endpoint: Endpoint,
     mut close: oneshot::Receiver<()>,
@@ -351,7 +356,7 @@ async fn supervise(
         .timeout(Duration::from_secs(1))
         .build()?;
     let (mut child, input, stderr_task) =
-        spawn_wake_helper(&helper, &endpoint.connection, attempt, port)?;
+        spawn_wake_helper(&helper, &root_dir, &endpoint.connection, attempt, port)?;
     let serve = gateway(listener, acceptor, queue);
     tokio::pin!(serve);
     let started = Instant::now();

@@ -62,6 +62,7 @@ opentelemetry-proto = { version = "0.31.0", default-features = false, features =
 prost = "0.14.1"
 
 [target.'cfg(windows)'.dependencies]
+teamy-broker-sdk = { git = "https://github.com/TeamDman/teamy-broker.git", rev = "cadb5d44e616d48aff3522e3e230b1a75abf65c2", optional = true }
 windows = { version = "0.62.2", features = [
     "Win32_Globalization",
     "Win32_Storage_FileSystem",
@@ -69,7 +70,8 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [features]
-dot-jobs = ["dep:rcgen", "dep:tokio-rustls", "dep:hyper", "dep:hyper-util", "dep:teamy-dot-bridge-protocol", "dep:axum", "dep:base64", "dep:hmac", "dep:reqwest", "dep:subtle", "dep:uuid"]
+dot-gate1 = ["dep:teamy-broker-sdk", "dep:uuid"]
+dot-jobs = ["dot-gate1", "dep:rcgen", "dep:tokio-rustls", "dep:hyper", "dep:hyper-util", "dep:teamy-dot-bridge-protocol", "dep:axum", "dep:base64", "dep:hmac", "dep:reqwest", "dep:subtle", "dep:uuid"]
 default = ["telemetry"]
 telemetry = ["teamy-tracing/otlp-http", "dep:ratatui"]
 windows-tray = ["telemetry", "windows/Wdk_System_Threading", "windows/Win32_Foundation", "windows/Win32_Graphics_Gdi", "windows/Win32_Security", "windows/Win32_System_Kernel", "windows/Win32_System_LibraryLoader", "windows/Win32_System_Pipes", "windows/Win32_System_Threading", "windows/Win32_UI_Shell", "windows/Win32_UI_WindowsAndMessaging"]

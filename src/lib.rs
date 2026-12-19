@@ -10,6 +10,8 @@ pub mod codex_app_server_process;
 pub mod codex_app_server_stdio;
 mod codex_app_server_websocket;
 mod codex_state;
+#[cfg(all(windows, feature = "dot-gate1"))]
+mod dot_gate1;
 mod dot_gate1_config;
 #[cfg(feature = "dot-jobs")]
 pub mod dot_jobs;

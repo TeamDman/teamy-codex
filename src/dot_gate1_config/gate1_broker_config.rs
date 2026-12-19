@@ -9,7 +9,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 
-/// The persisted, machine-local settings shared with the standalone Gate 1 runner.
+/// The persisted, machine-local Broker settings used by the Dot Gate 1 tunnel commands.
 #[derive(Facet)]
 #[facet(deny_unknown_fields, rename_all = "kebab-case")]
 pub(crate) struct Gate1BrokerConfig {

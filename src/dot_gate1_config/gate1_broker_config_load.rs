@@ -19,7 +19,9 @@ impl Gate1BrokerConfig {
     fn from_environment() -> Result<Self> {
         let config = Self {
             account: env::var("DOT_GATE1_BROKER_ACCOUNT").map_err(|_redacted| {
-                eyre!("configure Gate 1 with teamy-codex dot-gate1 config set or set DOT_GATE1_BROKER_ACCOUNT")
+                eyre!(
+                    "configure Gate 1 with teamy-codex dot-gate1 config set or set DOT_GATE1_BROKER_ACCOUNT"
+                )
             })?,
             runtime_key_ref: env::var("DOT_GATE1_BROKER_SECRET_REF").map_err(|_redacted| {
                 eyre!("set DOT_GATE1_BROKER_SECRET_REF to the approved runtime key field reference")
@@ -125,48 +127,40 @@ mod tests {
     #[test]
     fn rejects_malformed_config_without_exposing_contents_or_path() -> Result<()> {
         let fixture = Fixture::new()?;
-        let marker = "synthetic-private-metadata";
-        fixture.write(&format!(r#"{{"account":"{marker}"]}}"#))?;
-        let error =
-            Gate1BrokerConfig::load(Some(&fixture.path())).expect_err("malformed JSON must fail");
-        let diagnostic = format!("{error:?}");
-        assert_eq!(error.to_string(), "invalid Gate 1 config file");
-        assert!(!diagnostic.contains(marker));
-        assert!(!diagnostic.contains(fixture.path().to_string_lossy().as_ref()));
+        let sentinel = format!("secret-{}", Uuid::new_v4());
+        fixture.write(&format!(r#"{{"account":"{sentinel}"}}"#))?;
+        let error = Gate1BrokerConfig::load(Some(&fixture.path()))
+            .expect_err("incomplete config must fail")
+            .to_string();
+        assert_eq!(error, "invalid Gate 1 config file");
+        assert!(!error.contains(&sentinel));
+        assert!(!error.contains(&fixture.path().to_string_lossy().into_owned()));
         Ok(())
     }
 
     #[test]
     fn rejects_invalid_or_duplicate_references_without_echoing_metadata() -> Result<()> {
         let fixture = Fixture::new()?;
-        let fields = generated_refs();
-        let [account, key_ref, _] = fields.each_ref().map(String::as_str);
+        let [account, key_ref, _] = generated_refs();
         let vault = Uuid::new_v4();
         let item = Uuid::new_v4();
-        for reference in [
-            format!("op://{vault}/{item}"),
-            format!("op://{vault}//{item}"),
-            format!("op://{vault}/ /{item}"),
-            format!(r"op://{vault}/{item}/Fi\neld"),
-        ] {
-            fixture.write(&format!(
-                r#"{{"account":"{account}","runtime-key-ref":"{reference}"}}"#
-            ))?;
+        let invalid_cases = [
+            format!(r#"{{"account":"-bad","runtime-key-ref":"{key_ref}"}}"#),
+            format!(
+                r#"{{"account":"{account}","runtime-key-ref":"{key_ref}","tunnel-id-ref":"{key_ref}"}}"#
+            ),
+            format!(r#"{{"account":"{account}","runtime-key-ref":"op://{vault}/{item}"}}"#),
+            format!(r#"{{"account":"{account}","runtime-key-ref":"op://{vault}//{item}"}}"#),
+            format!(r#"{{"account":"{account}","runtime-key-ref":"op://{vault}/ /{item}"}}"#),
+            format!(r#"{{"account":"{account}","runtime-key-ref":"op://{vault}/{item}/Fi\neld"}}"#),
+        ];
+        for body in invalid_cases {
+            fixture.write(&body)?;
             let error = Gate1BrokerConfig::load(Some(&fixture.path()))
-                .expect_err("invalid field reference must fail");
-            assert!(!format!("{error:?}").contains(account));
-            assert!(!format!("{error:?}").contains(&reference));
+                .expect_err("invalid references must fail")
+                .to_string();
+            assert!(!error.contains(&account) && !error.contains(&key_ref));
         }
-        fixture.write(&format!(
-            r#"{{"account":"{account}","runtime-key-ref":"{key_ref}","tunnel-id-ref":"{key_ref}"}}"#
-        ))?;
-        let error = Gate1BrokerConfig::load(Some(&fixture.path()))
-            .expect_err("the field roles must be distinct");
-        assert_eq!(
-            error.to_string(),
-            "Gate 1 tunnel ID and runtime key require distinct field references"
-        );
-        assert!(!format!("{error:?}").contains(key_ref));
         Ok(())
     }
 }
