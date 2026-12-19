@@ -74,6 +74,15 @@ teamy-codex dot-jobs config check
 teamy-transcriber dot-bridge connect
 ```
 
+Once the relay is `DeliveryReady`, you can also push notes or command output directly from PowerShell without Studio:
+
+```powershell
+teamy-codex dot-jobs push "Build finished on main"
+git status --short | teamy-codex dot-jobs push
+```
+
+`dot-jobs push` sends through the authenticated local Windows named-pipe relay (requiring an already-connected `DeliveryReady` route), automatically splits messages longer than 2,048 UTF-8 bytes into sequential batches under one session UUID, and accepts optional `--session`, `--sequence`, `--connection`, and `--config-dir` flags.
+
 After the tunnel is online, subscribe your dedicated private voice listener.
 Keep the destination fixed to the intended private Dot chat, treat dictation as
 potentially misheard speech, and confirm consequential actions in chat. Wait for
@@ -109,11 +118,10 @@ claiming delivery, and inspect the room before repeating an uncertain send.
 
 ## Manual synthetic wake
 
-Install `teamy-codex-dot-gate1.exe` alongside `teamy-codex` and
-`teamy-transcriber`:
+Build or install `teamy-codex` with `--features dot-jobs` (which enables the `dot-gate1` Broker tunnel runner feature in the same binary):
 
 ```powershell
-cargo build --release --locked --offline --manifest-path tools/dot-gate1/Cargo.toml
+cargo install --path . --features dot-jobs --locked --bin teamy-codex --force
 ```
 
 Configure the 1Password account and distinct field references for your private
@@ -152,7 +160,7 @@ read-only list contain only opaque IDs and never enable transcript sharing.
 ```powershell
 cargo test --locked --offline --features dot-jobs --test dot_jobs --test dot_relay --test dot_gate1_config
 cargo test --locked --offline --features dot-jobs --lib dot_jobs::
-cargo test --locked --offline --manifest-path tools/dot-gate1/Cargo.toml
+cargo test --locked --offline --features dot-gate1 --lib dot_gate1
 ```
 
 The integration tests run against isolated temporary directories and fixture
@@ -192,15 +200,13 @@ certificate valid for `127.0.0.1` and a matching CA bundle, forwarding to
 `http://127.0.0.1:8797/mcp`. For Gate 1 the gateway must reject `/jobs`,
 `claim_job`, and `complete_job`.
 
-The runner uses the sibling Teamy Broker SDK (protocol v2) in a separate
-manifest to isolate Windows SDK dependencies. Save the account and 1Password
-field references locally without storing secret values:
+The tunnel runner lives inside `teamy-codex` behind the Windows `dot-gate1` Cargo feature (included in `dot-jobs`), pinning `teamy-broker-sdk` by Git revision. Save the account and 1Password field references locally without storing secret values:
 
 ```powershell
 $account = Read-Host '1Password account'
 $runtimeKeyRef = Read-Host 'Runtime API key field reference'
 $tunnelIdRef = Read-Host 'Tunnel ID field reference'
-cargo build --locked --offline --bin teamy-codex --target-dir target
+cargo build --locked --offline --features dot-gate1 --bin teamy-codex --target-dir target
 if ($LASTEXITCODE -ne 0) { throw 'Teamy Codex build failed' }
 & '.\target\debug\teamy-codex.exe' dot-gate1 config set `
     --account $account --runtime-key-ref $runtimeKeyRef --tunnel-id-ref $tunnelIdRef
@@ -220,7 +226,7 @@ references configured, Broker resolves the tunnel ID under its own memory lease
 and purges that lease before requesting the runtime key.
 
 ```powershell
-cargo run --locked --offline --manifest-path tools/dot-gate1/Cargo.toml -- run `
+cargo run --locked --offline --features dot-gate1 -- dot-gate1 run `
     --oauth-issuer $issuerOrigin --tunnel-client $tunnelClientExe `
     --tls-ca-bundle $gatewayCaBundle --gateway-port $gatewayPort --health-port $healthPort
 ```

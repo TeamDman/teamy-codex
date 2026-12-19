@@ -4,6 +4,7 @@ mod daemon;
 mod dot_jobs_cli;
 mod dot_jobs_command;
 mod ensure_running;
+mod push;
 mod relay_status;
 mod result;
 mod serve;

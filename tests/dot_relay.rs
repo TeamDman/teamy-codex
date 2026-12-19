@@ -223,6 +223,71 @@ fn slow_start_waits_and_cli_selection_is_redacted() -> eyre::Result<()> {
 }
 
 #[test]
+fn push_cli_validates_input_and_requires_delivery_ready_relay() -> eyre::Result<()> {
+    let fixture = Fixture::new()?;
+
+    // Reject empty/whitespace text and sequence 0 immediately.
+    let empty = fixture.command("push").arg("   ").output()?;
+    assert!(!empty.status.success());
+    assert!(
+        String::from_utf8_lossy(&empty.stderr).contains("cannot be empty"),
+        "{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+
+    let zero_seq = fixture
+        .command("push")
+        .args(["hello", "--sequence", "0"])
+        .output()?;
+    assert!(!zero_seq.status.success());
+    assert!(
+        String::from_utf8_lossy(&zero_seq.stderr).contains("--sequence must be at least 1"),
+        "{}",
+        String::from_utf8_lossy(&zero_seq.stderr)
+    );
+
+    // Reject when relay is stopped.
+    let stopped = fixture.command("push").arg("hello").output()?;
+    assert!(!stopped.status.success());
+    assert!(
+        String::from_utf8_lossy(&stopped.stderr).contains("not connected"),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+
+    // Reject when relay is only Paired (not DeliveryReady), via both arg and piped stdin.
+    assert_eq!(fixture.run("ensure-running")?.state, RelayState::Paired);
+    let paired_only = fixture.command("push").arg("hello").output()?;
+    assert!(!paired_only.status.success());
+    assert!(
+        String::from_utf8_lossy(&paired_only.stderr).contains("not delivery ready"),
+        "{}",
+        String::from_utf8_lossy(&paired_only.stderr)
+    );
+
+    let mut piped = fixture
+        .command("push")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = piped.stdin.take() {
+        use std::io::Write;
+        stdin.write_all(b"piped message")?;
+    }
+    let piped_out = piped.wait_with_output()?;
+    assert!(!piped_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&piped_out.stderr).contains("not delivery ready"),
+        "{}",
+        String::from_utf8_lossy(&piped_out.stderr)
+    );
+
+    assert_eq!(fixture.run("stop")?.state, RelayState::Stopped);
+    Ok(())
+}
+
+#[test]
 fn wrong_identity_never_reuses_or_stops_live_owner() -> eyre::Result<()> {
     let fixture = Fixture::new()?;
     let owner = fixture.run("ensure-running")?;

@@ -38,6 +38,7 @@ impl DotJobsArgs {
             DotJobsCommand::ApprovePush(args) => {
                 cancellation.cancellable_scope(|_| args.invoke()).await
             }
+            DotJobsCommand::Push(args) => args.invoke(cancellation).await,
             DotJobsCommand::TestWake(args) => {
                 cancellation.cancellable_scope(|_| args.invoke()).await
             }

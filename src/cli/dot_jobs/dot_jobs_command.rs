@@ -20,6 +20,8 @@ pub enum DotJobsCommand {
     Config(super::config::DotJobsConfigArgs),
     /// Pin the recipient of the latest synthetic delivery check using its marker on stdin.
     ApprovePush(super::approve_push::DotJobsApprovePushArgs),
+    /// Push text directly to the verified private Dot chat through the running local relay.
+    Push(super::push::DotJobsPushArgs),
     /// Emit one generated test message. No input is accepted.
     TestWake(super::test_wake::DotJobsTestWakeArgs),
     Serve(DotJobsServeArgs),
