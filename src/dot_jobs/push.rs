@@ -99,6 +99,12 @@ impl Push {
             .is_some_and(|saved| saved == id)
     }
 
+    #[cfg(test)]
+    pub(super) async fn expire_test_receipt(&self) {
+        let mut slot = self.candidate.lock().await;
+        slot.as_mut().expect("pending test receipt").since -= Duration::from_secs(300);
+    }
+
     // Confirmation is typed locally from a test receipt in the intended room.
     // Only the non-secret callback fingerprint survives the owner's lifetime.
     pub async fn confirm(&self, queue: &DotJobServer, marker: &str) -> bool {

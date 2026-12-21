@@ -548,6 +548,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_latest_unexpired_receipt_for_active_recipient_can_verify() -> Result<()> {
+        let (root, wake, mut sent, used) = setup_verified_push().await?;
+        let queue = &wake.queue;
+        let push = wake.push.as_ref().unwrap();
+        let expires = Utc::now() + TimeDelta::minutes(5);
+        let change = |name| async move {
+            queue
+                .subscriptions
+                .lock()
+                .await
+                .replace(Some((make_subscription(name)?, expires)))
+        };
+        change("second").await?;
+        assert_eq!(wake.state().await, WakeState::AwaitingApproval);
+        assert!(!push.confirm(queue, &used).await);
+        let mut receive = || -> Result<String> {
+            let payload = String::from_utf8(sent.try_recv()?)?;
+            let marker = payload
+                .split_once("Marker ")
+                .unwrap()
+                .1
+                .split('"')
+                .next()
+                .unwrap();
+            Ok(Uuid::parse_str(marker)?.to_string())
+        };
+        let _first = wake.send().await.unwrap();
+        let old = receive()?;
+        let id = wake.send().await.unwrap();
+        let latest = receive()?;
+        for invalid in ["wrong", &id, &old] {
+            assert!(!push.confirm(queue, invalid).await);
+            assert_eq!(wake.state().await, WakeState::AwaitingApproval);
+        }
+        push.expire_test_receipt().await;
+        assert!(!push.confirm(queue, &latest).await);
+        assert_eq!(wake.state().await, WakeState::AwaitingApproval);
+
+        let _id = wake.send().await.unwrap();
+        let replaced = receive()?;
+        change("third").await?;
+        assert!(!push.confirm(queue, &replaced).await);
+        assert_eq!(wake.state().await, WakeState::AwaitingApproval);
+        let _id = wake.send().await.unwrap();
+        let fresh = receive()?;
+        assert!(push.confirm(queue, &fresh).await);
+        assert_eq!(wake.state().await, WakeState::PushReady);
+        assert!(!push.confirm(queue, &fresh).await);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn push_requires_receipt_and_never_offers_fetch() -> Result<()> {
         let root = env::temp_dir().join(format!("teamy-wake-unverified-{}", Uuid::new_v4()));
         let dir = root.join(Uuid::new_v4().to_string());

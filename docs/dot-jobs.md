@@ -88,7 +88,12 @@ Keep the destination fixed to the intended private Dot chat, treat dictation as
 potentially misheard speech, and confirm consequential actions in chat. Wait for
 the trigger to activate, then select **Send test wake** or run
 `teamy-codex dot-jobs test-wake`. The generated check contains a one-time
-marker. Confirm only a marker actually received in the intended room:
+marker. In Studio, copy only the code after **Marker** from the newest check
+in the intended private Dot chat. Paste or type it into **Receipt marker** and
+click **Verify receipt**. **Wake accepted** confirms test submission only.
+**Receipt verified** enables the checkbox while keeping sharing off. A new
+test replaces the previous marker. The equivalent CLI accepts the marker on
+standard input.
 
 ```powershell
 Read-Host 'Marker received in the private room' | teamy-codex dot-jobs approve-push
